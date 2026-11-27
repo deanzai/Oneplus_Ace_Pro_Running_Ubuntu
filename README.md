@@ -24,7 +24,7 @@
 - **SuperVOOC / UFCS 私有快充协议**：当前仅支持标准 USB-PD 充电。
 - **摄像头子系统 (`camss` / IMX766 / OV08D / OV02B)**：未启用拍照与预览。
 - **屏下指纹识别**：未适配 TEE/光学指纹。
-- **R4 / R5 深度功耗收敛**：`s2idle` Connected Standby (`D3hot + MHI M3 + PCIe PME`) 已在 P3.15 完成；更深层的 PCIe ASPM/L1SS 与 AOSS/DDR sleep-set 功耗收敛仍暂缓。
+- **R4 / R5 深度功耗收敛**：`s2idle` Connected Standby (`D3hot + MHI M3 + PCIe PME`) 已在 P3.15 完成，**P3.16** 已进一步实现内核原生 **PCIe ASPM L1 + L1.1**；触发 `AER SDES` 的 **L1.2**（已屏蔽）、带外 **L2 + GPIO 96 `PEWAKE#`**（受限于 `WLAN.HSP.1.1` / 缺乏高通 DRV 协调，仅作为 `allow_l2_wow=1` 开关保留）以及完整的 AOSS/DDR sleep-set 功耗收敛仍暂缓。
 
 ## 3. 敏感信息脱敏说明
 
