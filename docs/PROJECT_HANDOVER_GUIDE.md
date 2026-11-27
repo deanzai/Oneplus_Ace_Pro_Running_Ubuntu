@@ -1,10 +1,10 @@
 # 一加 Ace Pro (PGP110 / ovaltine) 主线 Linux 移植完整工程指导手册
 
-> **文档版本**：v2.8 (P3.15 里程碑归档：`s2idle` Connected Standby 下保持 Wi-Fi 连接与来包自动唤醒)  
+> **文档版本**：v2.9 (P3.16 里程碑归档：PCIe ASPM L1+L1.1 原生启用、屏蔽不稳 L1.2、PMK8350 硬件 RTC 与原厂 `regdb.bin`)  
 > **更新时间**：2026-11-27  
 > **目标系统**：Ubuntu Desktop / Phosh Mobile Linux (Linux 7.3.0-rc4 mainline)  
 > **目标机型**：一加 Ace Pro (OnePlus Ace Pro / PGP110 / 内部代号 `ovaltine` / 项目代号 `21841`)  
-> **当前实机运行版本**：**P3.15 基线**（`7.3.0-rc4-ovaltine-p3-7-ufs1` 内核 `p3_15_boot.img` + R3 `vendor_boot_a` DTB + R1+R2 `msm.ko` + P3.10 `synaptics_tcm.ko` + P3.14 `qcom_battmgr.ko` + P3.15 `ath11k.ko`/`ath11k_pci.ko`/`qrtr-mhi.ko`，支持黑屏 `s2idle` Connected Standby、来包经 `PCIe PME (IRQ 184)` 自动唤醒且不影响 `qcom_battmgr` / `lxc-webui` / Stage 1 功耗策略，实机验证 `boot_id`: `5ee0f715-22f6-4e66-9214-cc75628c4fd7`；归档路径：[development/milestones/P3_15/](file://<WORKSPACE>/development/milestones/P3_15/)）
+> **当前实机运行版本**：**P3.16 基线**（`7.3.0-rc4-ovaltine-p3-7-ufs1` 内核 `p3_16_boot.img` + P3.16 `p3_16_vendor_boot.img` DTB + R1+R2 `msm.ko` + P3.10 `synaptics_tcm.ko` + P3.14 `qcom_battmgr.ko` + P3.16 `ath11k.ko`/`ath11k_pci.ko`/`qrtr-mhi.ko` + 原厂 `regdb.bin`，移除 `acepro-pcie-aspm.service` 改由内核原生启用 `ASPM L1 + L1.1` 并屏蔽易触发 `AER SDES` 的 `L1.2`，启用 `pmk8350_rtc` 硬件 wakealarm；归档路径：[development/milestones/P3_16/](file://<WORKSPACE>/development/milestones/P3_16/)）
 
 ---
 
@@ -409,6 +409,16 @@ P3.8 围绕 **R3（USB HS-only）** 与 **R1（显示 DSI PHY AHB `prepare` 生�
 * **实机验收 (`boot_id`: `5ee0f715-22f6-4e66-9214-cc75628c4fd7`, `p3_15_boot.img` `23efa9cf...`)**：
   - 冷启动零手动覆盖下完成 3 轮连续 `s2idle` 自动唤醒（C1 ~29s ping `202ms`/`0%` 丢包；C2 ~29s 免先 ping 直接 `ssh` `1225ms` 成功；C3 ~33s 连续再休眠 ping `172ms`/`0%` 丢包），`pmic_pwrkey +0`、`184 (PCIe PME)` `+1/+2/+2`、`cpu0..7 state1/s2idle/usage` `0->3`、`suspend_stats success=3, fail=0`、零 `DEAUTH_LEAVING` 与 MHI 超时。
   - Stage 1 (`PowerSaveMode 3<->0`)、`lxc-webui :6080` (`HTTP 200`) 与 `qcom_battmgr` 缓存耗时 (`0.07–60.21 ms`) 均保持正常；回退方式为仅刷写 `P3_8/p3_8_boot.img` 到 `boot_a` 或切换 Slot `_b`。
+
+### 10.0 P3.16 已完成实机验收项 (`PASS`)
+* **原生 PCIe ASPM L1 + L1.1 收敛（替代用户态 `performance` 临时规避）**：
+  * 移除 `acepro-pcie-aspm.service` 与 `90-acepro-pcie-aspm.rules`，改由 `pcie-qcom.c` `qcom_pcie_set_slot_cap()` 清除 `HPC|HPS` 并由 `qcom_pcie_clear_aspm_l1_2()` (`disable_l1_2=true`) 屏蔽易触发 `AER [5] SDES` 的 `L1.2`，保留 `ASPM L1 + L1.1`。
+  * Phosh `PowerSaveMode 3<->0` 与 30s `power_save on` 实测 `L1`/`L1.1` 稳定递增、`L1.2=0`、零 `AER SDES`，`iperf3` 无吞吐回退。
+* **原厂 BDF / `regdb.bin` 与 `L2 + PEWAKE#` 边界结论**：
+  * 采用原厂 `regdb.bin`（24,278 B）；`bdwlan.b0c` 在 `WLAN.HSP.1.1` / `2.0` 上均触发 `MHI_CB_EE_RDDM`，维持上游 `amss.bin`/`m3.bin`/`board-2.bin`。
+  * `allow_l2_wow=1` 下 `skip_perst_on_wow=0` 会引发 `msmgpio 96` 风暴、`skip_perst_on_wow=1` 下 `WLAN.HSP.1.1` 不拉低 `PEWAKE#`，默认保持 `allow_l2_wow=N`（`PCIe PME` 唤醒）。
+* **PMK8350 硬件 RTC & 非回归**：
+  * 启用 `&pmk8350_rtc { status = "okay"; };`（`CONFIG_RTC_DRV_PM8XXX=y`），通过 8s `s2idle` 与 15s `deep` S2R 定时唤醒；3 轮 `s2idle`、60s Wi-Fi + BT 共存压测、`acepro-idle-suspend`/`lxc-webui`/`qcom_battmgr`/R1/R2/R3 全部通过。
 
 ### 10.1 P3.9-R2 已完成实机验收项 (`TASK-20261120-010302`, `PASS`)
 * **根因修复**：在 `a6xx_gmu.c` 与 `a6xx_hfi.c` 修复 `a6xx_hfi_irq()`/`a6xx_gmu_irq()` 掩码过滤与 `IRQ_NONE` 返回、`a6xx_gmu_irq_disable()`/`a6xx_gmu_resume()` posted-write readback 刷新、`a6xx_hfi_queue_read()` `dma_rmb()` 与 `a6xx_hfi_wait_for_msg_interrupt()` `rspq` 非空轮询。

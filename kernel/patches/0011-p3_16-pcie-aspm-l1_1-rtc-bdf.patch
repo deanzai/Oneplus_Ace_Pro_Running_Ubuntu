@@ -1,0 +1,282 @@
+diff --git a/arch/arm64/boot/dts/qcom/sm8475-oneplus-ovaltine.dts b/arch/arm64/boot/dts/qcom/sm8475-oneplus-ovaltine.dts
+index dd23ccff3..834661e2e 100644
+--- a/arch/arm64/boot/dts/qcom/sm8475-oneplus-ovaltine.dts
++++ b/arch/arm64/boot/dts/qcom/sm8475-oneplus-ovaltine.dts
+@@ -470,6 +470,29 @@ wlan_en_sleep: wlan-en-sleep {
+ 		output-low;
+ 	};
+ 
++	pcie0_sleep_state: pcie0-sleep-state {
++		perst-pins {
++			pins = "gpio94";
++			function = "gpio";
++			drive-strength = <2>;
++			bias-pull-down;
++		};
++
++		clkreq-pins {
++			pins = "gpio95";
++			function = "gpio";
++			drive-strength = <2>;
++			bias-pull-up;
++		};
++
++		wake-pins {
++			pins = "gpio96";
++			function = "gpio";
++			drive-strength = <2>;
++			bias-pull-up;
++		};
++	};
++
+ 	bt_default: bt-default-state {
+ 		pins = "gpio81";
+ 		function = "gpio";
+@@ -646,6 +669,10 @@ eusb2_reset_ctrl: eusb2-reset-ctrl-state {
+ 	};
+ };
+ 
++&pmk8350_rtc {
++	status = "okay";
++};
++
+ &pon_pwrkey {
+ 	status = "okay";
+ };
+@@ -1069,16 +1096,30 @@ &wsa2_swr_active {
+ };
+ 
+ &pcie0 {
++	reg = <0 0x01c00000 0 0x3000>,
++	      <0 0x60000000 0 0xf1d>,
++	      <0 0x60000f20 0 0xa8>,
++	      <0 0x60001000 0 0x1000>,
++	      <0 0x60100000 0 0x100000>,
++	      <0 0x01c03000 0 0x1000>;
++	reg-names = "parf", "dbi", "elbi", "atu", "config", "mhi";
++	/delete-property/ wake-gpios;
++	pinctrl-names = "default", "sleep";
++	pinctrl-0 = <&pcie0_default_state>;
++	pinctrl-1 = <&pcie0_sleep_state>;
+ 	vdda-supply = <&pm8350_l5>;
+ 	status = "okay";
+ };
+ 
+ &pcieport0 {
+ 	aspm-no-l0s;
++	t-power-on-us = <150>;
++	wake-gpios = <&tlmm 96 GPIO_ACTIVE_LOW>;
+ 
+ 	wifi@0 {
+ 		compatible = "pci17cb,1103";
+ 		reg = <0x10000 0x0 0x0 0x0 0x0>;
++		qcom,ath11k-calibration-variant = "OnePlus-Ace-Pro-PGP110";
+ 
+ 		vddrfacmn-supply = <&vreg_pmu_rfa_cmn_0p8>;
+ 		vddaon-supply = <&vreg_pmu_aon_0p8>;
+diff --git a/drivers/net/wireless/ath/ath11k/pci.c b/drivers/net/wireless/ath/ath11k/pci.c
+index 532437460..f2389827f 100644
+--- a/drivers/net/wireless/ath/ath11k/pci.c
++++ b/drivers/net/wireless/ath/ath11k/pci.c
+@@ -919,6 +919,15 @@ static int ath11k_pci_hif_resume(struct ath11k_base *ab)
+ {
+ 	struct ath11k_pci *ar_pci = ath11k_pci_priv(ab);
+ 
++	spin_lock_bh(&ar_pci->window_lock);
++	ar_pci->register_window = 0;
++	if (ab->hw_params.static_window_map)
++		ath11k_pci_select_static_window(ar_pci);
++	spin_unlock_bh(&ar_pci->window_lock);
++
++	if (test_bit(ATH11K_FLAG_MULTI_MSI_VECTORS, &ab->dev_flags))
++		ath11k_pci_aspm_restore(ar_pci);
++
+ 	return ath11k_mhi_resume(ar_pci);
+ }
+ 
+@@ -1196,7 +1205,7 @@ static int ath11k_pci_probe(struct pci_dev *pdev,
+ 	if (ab_pci->rsc_dev && (ath11k_pci_keep_d0 || ab->wow.d0_wow))
+ 		device_init_wakeup(ab_pci->rsc_dev, true);
+ 
+-	{
++	if (!(pdev->bus && pdev->bus->self && pdev->bus->self->wake)) {
+ 		struct pci_host_bridge *bridge = pci_find_host_bridge(pdev->bus);
+ 		struct device *ctrl_dev = bridge ? bridge->dev.parent : NULL;
+ 
+diff --git a/drivers/pci/controller/dwc/pcie-qcom.c b/drivers/pci/controller/dwc/pcie-qcom.c
+index 647ec2970..356a41869 100644
+--- a/drivers/pci/controller/dwc/pcie-qcom.c
++++ b/drivers/pci/controller/dwc/pcie-qcom.c
+@@ -31,6 +31,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/phy/pcie.h>
+ #include <linux/phy/phy.h>
++#include <linux/pinctrl/consumer.h>
+ #include <linux/regulator/consumer.h>
+ #include <linux/reset.h>
+ #include <linux/slab.h>
+@@ -47,6 +48,26 @@ module_param(keep_min_opp_s2idle, bool, 0644);
+ MODULE_PARM_DESC(keep_min_opp_s2idle,
+ 		 "Keep minimum PCIe OPP instead of clearing OPP during non-S2RAM s2idle");
+ 
++static bool clear_slot_hpc = true;
++module_param(clear_slot_hpc, bool, 0644);
++MODULE_PARM_DESC(clear_slot_hpc,
++		 "Clear PCI_EXP_SLTCAP_HPC/HPS when supports-hotplug is absent");
++
++static bool allow_l2_wow;
++module_param(allow_l2_wow, bool, 0644);
++MODULE_PARM_DESC(allow_l2_wow,
++		 "Allow dw_pcie_suspend_noirq (L2/WoW) during non-S2RAM s2idle");
++
++static bool skip_perst_on_wow;
++module_param(skip_perst_on_wow, bool, 0644);
++MODULE_PARM_DESC(skip_perst_on_wow,
++		 "Skip PERST# assertion in host_deinit when skip_pwrctrl_off is set");
++
++static bool disable_l1_2 = true;
++module_param(disable_l1_2, bool, 0644);
++MODULE_PARM_DESC(disable_l1_2,
++		 "Mask L1.2 in PCIe Root Port L1SS capabilities while keeping L1/L1.1 enabled");
++
+ /* PARF registers */
+ #define PARF_SYS_CTRL				0x00
+ #define PARF_PM_CTRL				0x20
+@@ -382,6 +403,31 @@ static void qcom_pcie_clear_aspm_l0s(struct dw_pcie *pci)
+ 	dw_pcie_dbi_ro_wr_dis(pci);
+ }
+ 
++static void qcom_pcie_clear_aspm_l1_2(struct dw_pcie *pci)
++{
++	u16 l1ss;
++	u32 val;
++
++	if (!READ_ONCE(disable_l1_2))
++		return;
++
++	l1ss = dw_pcie_find_ext_capability(pci, PCI_EXT_CAP_ID_L1SS);
++	if (!l1ss)
++		return;
++
++	dw_pcie_dbi_ro_wr_en(pci);
++
++	val = readl(pci->dbi_base + l1ss + PCI_L1SS_CAP);
++	val &= ~(PCI_L1SS_CAP_PCIPM_L1_2 | PCI_L1SS_CAP_ASPM_L1_2);
++	writel(val, pci->dbi_base + l1ss + PCI_L1SS_CAP);
++
++	val = readl(pci->dbi_base + l1ss + PCI_L1SS_CTL1);
++	val &= ~(PCI_L1SS_CTL1_PCIPM_L1_2 | PCI_L1SS_CTL1_ASPM_L1_2);
++	writel(val, pci->dbi_base + l1ss + PCI_L1SS_CTL1);
++
++	dw_pcie_dbi_ro_wr_dis(pci);
++}
++
+ static void qcom_pcie_set_slot_cap(struct dw_pcie *pci)
+ {
+ 	u16 offset = dw_pcie_find_capability(pci, PCI_CAP_ID_EXP);
+@@ -402,6 +448,9 @@ static void qcom_pcie_set_slot_cap(struct dw_pcie *pci)
+ 	 * Attention Button Present in Slot Capabilities.
+ 	 */
+ 	val &= ~PCI_EXP_SLTCAP_ABP;
++	if (clear_slot_hpc &&
++	    !of_property_read_bool(pci->dev->of_node, "supports-hotplug"))
++		val &= ~(PCI_EXP_SLTCAP_HPC | PCI_EXP_SLTCAP_HPS);
+ 	writel(val, pci->dbi_base + offset + PCI_EXP_SLTCAP);
+ 
+ 	dw_pcie_dbi_ro_wr_dis(pci);
+@@ -1427,6 +1476,7 @@ static int qcom_pcie_host_init(struct dw_pcie_rp *pp)
+ 	dw_pcie_remove_ext_capability(pcie->pci, PCI_EXT_CAP_ID_DPC);
+ 
+ 	qcom_pcie_configure_ports(pcie);
++	qcom_pcie_clear_aspm_l1_2(pcie->pci);
+ 
+ 	qcom_pcie_perst_deassert(pcie);
+ 
+@@ -1461,7 +1511,8 @@ static void qcom_pcie_host_deinit(struct dw_pcie_rp *pp)
+ 	struct dw_pcie *pci = to_dw_pcie_from_pp(pp);
+ 	struct qcom_pcie *pcie = to_qcom_pcie(pci);
+ 
+-	qcom_pcie_perst_assert(pcie);
++	if (!(pci->pp.skip_pwrctrl_off && READ_ONCE(skip_perst_on_wow)))
++		qcom_pcie_perst_assert(pcie);
+ 
+ 	if (!pci->pp.skip_pwrctrl_off) {
+ 		/*
+@@ -1855,6 +1906,17 @@ static int qcom_pcie_link_transition_count(struct seq_file *s, void *data)
+ {
+ 	struct qcom_pcie *pcie = (struct qcom_pcie *)dev_get_drvdata(s->private);
+ 
++	if (pcie->pci->suspended) {
++		seq_puts(s, "suspended\n");
++		return 0;
++	}
++
++	seq_printf(s, "PARF_LTSSM: 0x%08x\n",
++		   readl_relaxed(pcie->parf + PARF_LTSSM));
++
++	seq_printf(s, "PARF_PM_CTRL: 0x%08x\n",
++		   readl_relaxed(pcie->parf + PARF_PM_CTRL));
++
+ 	seq_printf(s, "L0s transition count: %u\n",
+ 		   readl_relaxed(pcie->mhi + PARF_DEBUG_CNT_PM_LINKST_IN_L0S));
+ 
+@@ -2152,6 +2214,16 @@ static int qcom_pcie_parse_legacy_binding(struct qcom_pcie *pcie)
+ 	INIT_LIST_HEAD(&perst->list);
+ 	list_add_tail(&perst->list, &port->perst);
+ 
++	if (of_property_read_u32(dev->of_node, "t-power-on-us",
++				 &port->l1ss_t_power_on)) {
++		for_each_child_of_node_scoped(dev->of_node, child) {
++			if (of_node_is_type(child, "pci") &&
++			    !of_property_read_u32(child, "t-power-on-us",
++						  &port->l1ss_t_power_on))
++				break;
++		}
++	}
++
+ 	return 0;
+ }
+ 
+@@ -2368,9 +2440,12 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
+ 	if (!pcie)
+ 		return 0;
+ 
+-	ret = dw_pcie_suspend_noirq(pcie->pci);
+-	if (ret)
+-		return ret;
++	if (READ_ONCE(allow_l2_wow) ||
++	    pm_suspend_target_state == PM_SUSPEND_MEM) {
++		ret = dw_pcie_suspend_noirq(pcie->pci);
++		if (ret)
++			return ret;
++	}
+ 
+ 	if (pcie->pci->suspended) {
+ 		ret = icc_disable(pcie->icc_mem);
+@@ -2383,6 +2458,9 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
+ 
+ 		if (pcie->use_pm_opp)
+ 			dev_pm_opp_set_opp(pcie->pci->dev, NULL);
++
++		pinctrl_pm_select_sleep_state(dev);
++		dev_info(dev, "PCIe L2 suspend_noirq entered (sleep pinctrl)\n");
+ 	} else {
+ 		/*
+ 		 * Set minimum bandwidth required to keep data path
+@@ -2450,6 +2528,8 @@ static int qcom_pcie_resume_noirq(struct device *dev)
+ 			goto disable_icc_cpu;
+ 		}
+ 
++		pinctrl_pm_select_default_state(dev);
++
+ 		/*
+ 		 * Ignore -ENODEV & -EIO here since it is expected when no
+ 		 * endpoint is connected to the PCIe link.
+@@ -2457,6 +2537,7 @@ static int qcom_pcie_resume_noirq(struct device *dev)
+ 		ret = dw_pcie_resume_noirq(pcie->pci);
+ 		if (ret && ret != -ENODEV && ret != -EIO)
+ 			goto disable_icc_mem;
++		dev_info(dev, "PCIe L2 resume_noirq exited (ret=%d)\n", ret);
+ 	} else {
+ 		if (pm_suspend_target_state != PM_SUSPEND_MEM) {
+ 			if (pcie->use_pm_opp) {

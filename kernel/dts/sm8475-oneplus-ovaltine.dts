@@ -470,6 +470,29 @@
 		output-low;
 	};
 
+	pcie0_sleep_state: pcie0-sleep-state {
+		perst-pins {
+			pins = "gpio94";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-down;
+		};
+
+		clkreq-pins {
+			pins = "gpio95";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+
+		wake-pins {
+			pins = "gpio96";
+			function = "gpio";
+			drive-strength = <2>;
+			bias-pull-up;
+		};
+	};
+
 	bt_default: bt-default-state {
 		pins = "gpio81";
 		function = "gpio";
@@ -644,6 +667,10 @@
 		output-low;
 		bias-disable;
 	};
+};
+
+&pmk8350_rtc {
+	status = "okay";
 };
 
 &pon_pwrkey {
@@ -1069,16 +1096,30 @@
 };
 
 &pcie0 {
+	reg = <0 0x01c00000 0 0x3000>,
+	      <0 0x60000000 0 0xf1d>,
+	      <0 0x60000f20 0 0xa8>,
+	      <0 0x60001000 0 0x1000>,
+	      <0 0x60100000 0 0x100000>,
+	      <0 0x01c03000 0 0x1000>;
+	reg-names = "parf", "dbi", "elbi", "atu", "config", "mhi";
+	/delete-property/ wake-gpios;
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&pcie0_default_state>;
+	pinctrl-1 = <&pcie0_sleep_state>;
 	vdda-supply = <&pm8350_l5>;
 	status = "okay";
 };
 
 &pcieport0 {
 	aspm-no-l0s;
+	t-power-on-us = <150>;
+	wake-gpios = <&tlmm 96 GPIO_ACTIVE_LOW>;
 
 	wifi@0 {
 		compatible = "pci17cb,1103";
 		reg = <0x10000 0x0 0x0 0x0 0x0>;
+		qcom,ath11k-calibration-variant = "OnePlus-Ace-Pro-PGP110";
 
 		vddrfacmn-supply = <&vreg_pmu_rfa_cmn_0p8>;
 		vddaon-supply = <&vreg_pmu_aon_0p8>;

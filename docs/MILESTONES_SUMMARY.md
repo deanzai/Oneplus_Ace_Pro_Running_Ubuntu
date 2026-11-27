@@ -1,4 +1,4 @@
-# 里程碑交付摘要（P3.8 / P3.9 / P3.10 / P3.11 / P3.12 / P3.13 / P3.14 / P3.15）
+# 里程碑交付摘要（P3.8 / P3.9 / P3.10 / P3.11 / P3.12 / P3.13 / P3.14 / P3.15 / P3.16）
 
 > [!CAUTION]
 > **仅限测试与研究使用，不作正式环境使用（FOR TESTING & RESEARCH ONLY — NOT FOR PRODUCTION USE）**。
@@ -15,6 +15,7 @@
 | **P3.13** | 未插电黑屏 180s 自动 `deep` 休眠 (`acepro-idle-suspend.service`) + `qcom_battmgr` `mAh`/`uAh` 满充容量导出修复（消除 `upowerd` `nan`） | `0008-p3_13-qcom-battmgr-unit-mah.patch`<br>`qcom_battmgr.ko` | `8fc2d72a39fb3925d186aa33ed4103705e407eac01d1080e3baad7c35cc595e9` (`qcom_battmgr.ko`) |
 | **P3.14** | `qcom_battmgr` 256B OEM 电量计缓冲异步刷新与缓存直读（消除 450ms sysfs 阻塞，读取降至 `0.03~33ms`，恢复 `lxc-webui` 功率采集） | `0009-p3_14-qcom-battmgr-async-oem-cache.patch`<br>`qcom_battmgr.ko` | `126d536bbd324bd5114ca220c3eede4041ea939d74d354570d11066d33e211d4` (`qcom_battmgr.ko`) |
 | **P3.15** | WCN6855 `s2idle` Connected Standby 保活与来包自动唤醒（`d0_wow=N, keep_d0=N` 走 D3hot+MHI M3 经 Root Port `PCIe PME` 唤醒、`pcie-qcom` 保持最低 OPP、`wow` NACK `-EBUSY` 回滚防断链、动态 `wiphy` WoWLAN 钩子） | `0010-p3_15-ath11k-wowlan-pcie-pme-s2idle.patch`<br>`Image.gz` / `ath11k.ko` / `ath11k_pci.ko` / `qrtr-mhi.ko`<br>`acepro-wowlan` / `acepro-idle-suspend.py` | `1f37d83044ceed92869ef5f99c68b49fc2f99c15f193cc680c42daf6bc282e91455` (`Image.gz`)<br>`4a6d12e5b538982c3990ab242f55bc80185fc1512fc6dfc12b95176c6788b62a` (`ath11k.ko`)<br>`f08dc2b65f1543de14dae78c28c683a75dfef20ef85444632d6293300ae42035` (`ath11k_pci.ko`)<br>`9de8a0af84206f2f78b3ca106a0e0168f5f6a7f923c121f8d88265e2497cb78d` (`qrtr-mhi.ko`) |
+| **P3.16** | 移除用户态 `acepro-pcie-aspm.service`，内核原生启用 PCIe ASPM L1+L1.1 并屏蔽不稳 L1.2 (`AER SDES`)；启用 `pmk8350_rtc` (`rtc0`) 硬件 wakealarm (`CONFIG_RTC_DRV_PM8XXX=y`)；采用原厂 `regdb.bin` | `0011-p3_16-pcie-aspm-l1_1-rtc-bdf.patch`<br>`Image.gz` / `sm8475-oneplus-ovaltine.dtb`<br>`ath11k.ko` / `ath11k_pci.ko` / `qrtr-mhi.ko` | `034d8f3c81567176948675a96267916c6c305543dcf86945cbe6d2276a9874e6` (`0011` patch)<br>`b00f5f97445fd37fe9c5875c7ac4014c172b70ca7dbe23bb61c9e01630aa8766` (`Image.gz`)<br>`a3599057ee9367a4349b659b2f1622bda3ff2373973da1d1cbb4f15078eae835` (`dtb`)<br>`97ed8f6047afb955c78a7ac884ab8cd35bd221b0c883393eca8bbdf68c1bface` (`ath11k.ko`)<br>`cf07aa208e4f58849e4cbf1def06e012e5ee2630279590b2c1da78b9e1aacff6` (`ath11k_pci.ko`)<br>`2611212b45e4920a2171c1489433fa5d6e052e55f66bc81d1dac937c9af1b7ff` (`qrtr-mhi.ko`) |
 
 ## 2. P3.10 S2R 4 轮实机验收矩阵 (`PASS`)
 
