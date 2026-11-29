@@ -1,10 +1,10 @@
 # 一加 Ace Pro (PGP110 / ovaltine) 主线 Linux 移植完整工程指导手册
 
-> **文档版本**：v2.9 (P3.16 里程碑归档：PCIe ASPM L1+L1.1 原生启用、屏蔽不稳 L1.2、PMK8350 硬件 RTC 与原厂 `regdb.bin`)  
-> **更新时间**：2026-11-27  
+> **文档版本**：v2.10 (P3.17 里程碑归档：VPU2.0 `qcom-iris` 硬件解码、Adreno 730 900MHz、全功能 USB 2.0 与 CDSP 暂缓定界)  
+> **更新时间**：2026-11-30  
 > **目标系统**：Ubuntu Desktop / Phosh Mobile Linux (Linux 7.3.0-rc4 mainline)  
 > **目标机型**：一加 Ace Pro (OnePlus Ace Pro / PGP110 / 内部代号 `ovaltine` / 项目代号 `21841`)  
-> **当前实机运行版本**：**P3.16 基线**（`7.3.0-rc4-ovaltine-p3-7-ufs1` 内核 `p3_16_boot.img` + P3.16 `p3_16_vendor_boot.img` DTB + R1+R2 `msm.ko` + P3.10 `synaptics_tcm.ko` + P3.14 `qcom_battmgr.ko` + P3.16 `ath11k.ko`/`ath11k_pci.ko`/`qrtr-mhi.ko` + 原厂 `regdb.bin`，移除 `acepro-pcie-aspm.service` 改由内核原生启用 `ASPM L1 + L1.1` 并屏蔽易触发 `AER SDES` 的 `L1.2`，启用 `pmk8350_rtc` 硬件 wakealarm；归档路径：[development/milestones/P3_16/](file://<WORKSPACE>/development/milestones/P3_16/)）
+> **当前实机运行版本**：**P3.17 基线**（`7.3.0-rc4-ovaltine-p3-7-ufs1+` 内核 `p3_17_boot.img` + `p3_17_vendor_boot.img` + `vpu20_4v.mbn` + `qcom-iris.ko` 硬件解码 + Adreno 730 900MHz 13 档 OPP + 全功能 USB 2.0；归档路径：[development/milestones/P3_17/](file://<WORKSPACE>/development/milestones/P3_17/)）
 
 ---
 
@@ -38,7 +38,7 @@
   * 双智能功放：双路 NXP TFA9874 (I2C13，地址 `0x34` / `0x35`，Tertiary TDM 接口)
   * DSP 拓扑：高通 AudioReach (`audioreach.bin` + `OnePlus-Ace-Pro-tplg.bin`)
 * **无线网络**：WCN6855 (PCIe 接口 Wi-Fi 6E + UART20 蓝牙 5.2)
-* **USB / 充电**：Type-C USB 2.0/3.0，NXP PTN3222 eUSB2 Repeater + FSA4480 Mux，支持 150W SuperVOOC (原厂)
+* **USB / 充电**：物理 Type-C 接口仅接线 **USB 2.0**（无 SuperSpeed TX/RX 差分对，无 DP Alt-Mode，即使在原厂 ColorOS 下亦如此）；NXP PTN3222 eUSB2 Repeater + FSA4480 Mux，支持 150W SuperVOOC (原厂)
 
 ### 1.2 关键设备匹配标识 (Device Matching IDs)
 ABL (Android Bootloader) 启动时强校验设备树节点的设备识别码：
@@ -64,7 +64,7 @@ oplus,region-id = <0x01 0x02>;
 
 ### 2.2 全分区出厂镜像冷备份 (Golden Backup)
 已完成全量 136 个 UFS 分区的 SHA256 校验归档：
-* **备份存储路径**：`<WORKSPACE_ROOT>/pgp110_backup/`
+* **备份存储路径**：`<BACKUP_DIR>/`
 * **校验索引**：`pgp110_backup/SHA256SUMS.txt`
 * **关键保留镜像**：
   * `boot_b.img`, `vendor_boot_b.img`, `dtbo_b.img`, `vbmeta_b.img`, `vbmeta_system_b.img`
@@ -90,10 +90,12 @@ oplus,region-id = <0x01 0x02>;
 | **屏幕显示** | **PASS** | `panel-boe-rm692e5.c` + `msm_drm` | Reset: GPIO 3, TE: GPIO 86, Vout: GPIO 90, VDDR: GPIO 180; Lane rate: 1100 Mbps | 需初始化序列 |
 | **多刷新率切换** | **PASS** | `panel-boe-rm692e5.c` (DCS) | 60Hz: `FE 40 / BD 00 / FE 00`<br>90Hz: `FE 40 / BD 06 / FE 00`<br>120Hz: `FE 40 / BD 05 / FE 00` | 驱动原生支持 |
 | **电容触控** | **PASS** | `synaptics_tcm_spi.c` | SPI4, CS: 0, IRQ: GPIO 21, Reset: GPIO 20, AVDD: GPIO 97 | 自动识别 |
-| **GPU 加速** | **PASS** | `msm` + `a6xx_gpu` (Adreno 730) | `3d00000.gpu`, GMU: `3d6a000.gmu` (PM: auto) | `a730_zap.mdt` |
+| **GPU 加速** | **PASS** | `msm` + `a6xx_gpu` (Adreno 730) | `3d00000.gpu` (13 档 SM8475 OPP: `220..900 MHz`), GMU: `3d6a000.gmu` (PM: auto) | `a730_zap.mdt` |
+| **VPU2.0 视频解码** | **PASS** | `qcom-iris` (`/dev/video0`) | `aa00000.video-codec` (`dma-coherent`, `SLAVE_EBI1`, `RPMHPD_MXC`), H.264/HEVC/VP9 1080p HW 解码通过（`/dev/video1` 编码暂缓屏蔽） | `vpu20_4v.mbn` |
 | **Wi-Fi 6E** | **PASS** | `ath11k_pci` | PCIe 总线, PMIC RF 供电规约 | `qca6390/*` / `wlan/*` |
 | **蓝牙 5.2** | **PASS** | `hci_uart` (`qcom,wcn6855-bt`) | UART20, 波特率 3200000 | `hpnv21.b80` 等 |
-| **USB Gadget** | **PASS** | `dwc3-qcom` + `configfs` | NXP PTN3222 (I2C14 @ 0x4f), FSA4480 (@ 0x42), eUSB2 PHY | 内建 |
+| **USB 2.0 (Gadget/Host)** | **PASS** | `dwc3-qcom` + `configfs` | 物理端口仅 USB 2.0；HS-only + L2 host-gate 修复 + OTG host `.ko` / `F_HID` / `F_UAC2`（物理 OTG 外设实插待用户验证） | 内建 |
+| **CDSP / Hexagon NPU** | **暂缓 / 待开发** | `remoteproc_cdsp` | `32300000` (`/dev/fastrpc-cdsp`), 常规桌面/视频负载暂不使用，需额外 S2R/功耗验证 | `cdsp.mdt`+`b00..b17` (`modem.img`) |
 | **双立体声扬声器**| **PASS** | `tfa9874.c` + `snd-sc8280xp` | I2C13 @ `0x34` (L, GPIO 50), `0x35` (R, GPIO 51), Tertiary TDM | `OnePlus-Ace-Pro-tplg.bin` |
 | **耳机/麦克风** | **PASS** | `wcd938x` + `soundwire` | SoundWire swr1 / swr2, WCD9385 Reset GPIO 112 | `wcd938x_*.mbn` |
 | **电池与充电** | **PASS** | `qcom_battmgr.c` | PMIC GLINK, USB-ID GPIO 174 | ADSP 通信 |
@@ -297,7 +299,7 @@ ssh root@172.16.42.1 "tar -xzf /tmp/p3_5_modules_fw.tar.gz -C /usr && depmod -a 
 自 2026-11-17 起，内核与系统演进全面纳入 **AI-Development-Orchestrator** 人工门禁工作流管理，严禁直接在主工作区或未经审批跳过门禁修改/刷写内核。
 
 ### 8.1 目录架构
-* **调度器源码目录**：`<WORKSPACE_ROOT>/AI-Development-Orchestrator/`
+* **调度器源码目录**：`<HOME>/文档/oneplus_ace_pro/AI-Development-Orchestrator/`
   * 核心程序：`app.py`（Tkinter 桌面审批控制台）、`coordinator.py`（命令行/门禁协调器）、`config/models.json`、角色配置 `profiles/{planner,executor,reviewer}.config.toml`、提示词 `prompts/`、模板 `templates/`、`install.sh`、`run.sh`。
 * **Ace Pro 规范化开发目录**：`<WORKSPACE>/development/`
   * `admission/xec-linux-7.3-rc4`：纯净基准仓库（Clean admission repo，base commit `6d6be0ba139e89d843e62f56cbd9f829775901d5`），仅作只读基线，**禁止作为执行修改目录**。
@@ -328,7 +330,7 @@ ssh root@172.16.42.1 "tar -xzf /tmp/p3_5_modules_fw.tar.gz -C /usr && depmod -a 
 * **LXC 容器与网络实测通过**：
   * 双容器并行（`acepro-p36-r2a`、`acepro-p36-r2b`）完成两轮启停生命周期与 `lxc-net` 重启恢复验证：
   * DHCP 正常分配 IPv4（`10.0.3.15/24`、`10.0.3.16/24`；首轮单容器 smoke 为 `10.0.3.152/24`），PID 与网络命名空间独立，`Seccomp=2`；
-  * 容器经 `10.0.3.1` 正常解析 `example.com` IPv4 DNS，同桥互 ping 成功，并经 Wi-Fi（`<GATEWAY>60`）完成 HTTP 外网访问与 SNAT 计数实证（后续 P3.6/P3.7 A/B 对照中经 USB `172.16.42.1` 完成每版 12 次独立 HTTP SNAT 验证）。
+  * 容器经 `10.0.3.1` 正常解析 `example.com` IPv4 DNS，同桥互 ping 成功，并经 Wi-Fi（`<GATEWAY_IP>60`）完成 HTTP 外网访问与 SNAT 计数实证（后续 P3.6/P3.7 A/B 对照中经 USB `172.16.42.1` 完成每版 12 次独立 HTTP SNAT 验证）。
 * **6080 面板测点性质确认**（`THERMAL-20261118-01`）：
   * 设备内置 6080 面板（`lxc-webui.service`，`/opt/lxc-webui/lxc-webui`，接口 `GET /api/dashboard`）显示的 43–45°C（三轮采样八核范围 `43.4–45.1°C`）**确认为 CPU/SoC 温度**（`stats.cpu_cores[].temp_c`），而非电池（同期 `39.7°C`）或外壳表面温度。
 
@@ -364,7 +366,7 @@ ssh root@172.16.42.1 "tar -xzf /tmp/p3_5_modules_fw.tar.gz -C /usr && depmod -a 
 P3.8 围绕 **R3（USB HS-only）** 与 **R1（显示 DSI PHY AHB `prepare` 生命周期）** 完成交付并归档于 [development/milestones/P3_8/](file://<WORKSPACE>/development/milestones/P3_8/)；随后 **P3.9 (`TASK-20261120-010302`)** 完成 **R2（GPU/GMU Runtime PM HFI 中断与内存序根治）**、撤销设备端保活规则并归档于 [development/milestones/P3_9/](file://<WORKSPACE>/development/milestones/P3_9/)。
 
 ### 10.0-B P3.12 Wi-Fi 静态 IP 固化与 `qcom_battmgr` PD/PPS 优化 (`TASK-20261123-231500`, `PASS`)
-* **Wi-Fi 静态 IP 固化 (`<STATIC_IP>/24`)**：通过 `nmcli` 将 `<WIFI_SSID>`（`<NM_UUID>`）设为 `manual` `<STATIC_IP>/24`（网关/DNS `<GATEWAY>`，不改随机 MAC；原配置备份于 `/root/90-NM-<NM_UUID>.yaml.bak`），跨重启验证 MAC 变化后 IP 仍稳定锁定 `<STATIC_IP>/24`。
+* **Wi-Fi 静态 IP 固化 (`<DEVICE_WIFI_IP>/24`)**：通过 `nmcli` 将 `<WIFI_SSID>`（`<NM_UUID>`）设为 `manual` `<DEVICE_WIFI_IP>/24`（网关/DNS `<GATEWAY_IP>`，不改随机 MAC；原配置备份于 `/root/90-NM-<NM_UUID>.yaml.bak`），跨重启验证 MAC 变化后 IP 仍稳定锁定 `<DEVICE_WIFI_IP>/24`。
 * **对照原厂 `oplus_battery_sm8450.c` / `oplus-chg-21841.dtsi` 实现与发现**：
   * 新增 `PPS_OPCODE_READ_BUFFER (0x10004)` 成功解码适配器全部 PDO（`5V/3A`, `9V/3A`, `12V/3A`, `15V/3A`, `20V/7A`, `PPS 3.3-21V 6.35A`、`subtype=0, pps_type=1, fcc_lim_max=4500000`）；
   * 处理 `0x58/0x5A/0x78/0x79` ADSP 通知消除 `unknown notification: 0x78`，新增 `adap_cfg_lock` 串行化与阶梯 AICL 消除 VBUS 塌陷；
@@ -401,7 +403,7 @@ P3.8 围绕 **R3（USB HS-only）** 与 **R1（显示 DSI PHY AHB `prepare` 生�
   2. SM8450/SM8475 PCIe 使用 OPP 表（`pcie->use_pm_opp=true`），`qcom_pcie_suspend_noirq()` 在非 S2RAM `s2idle` 下即便 `!pcie->pci->suspended`（链路保持激活）也无条件调用 `dev_pm_opp_set_opp(dev, NULL)`，撤除了 `pcie_noc -> mc_virt` 互联与 `rpmhpd` 最低电压档位，阻塞 EP 上行唤醒报文/MSI。
   3. `ath11k` 在 `D0-WoW` 下通过 HTC wakeup 上报无法穿透，而在 `D3hot + MHI M3` (`d0_wow=false, keep_d0=false`, `pause_iface=0, flags=0x20`) 配合 Root Port `00:00.0` `power/wakeup=enabled` 时，WCN6855 匹配 WoWLAN 规则后触发 `PCIe PME (IRQ 184)` 稳定唤醒全核。
   4. 遇到固件瞬时忙应答 `ATH11K_HTC_MSG_NACK_SUSPEND` 时，原 `ath11k_wow_op_suspend()` 仅重试 3 次并返回正值 `1`，触发 `cfg80211_leave_all()` 主动 `DEAUTH_LEAVING` 断网并下电 MHI 导致恢复超时 `-110`。
-* **修复方案（[development/milestones/P3_15/](file://<WORKSPACE>/development/milestones/P3_15/)，`0010-p3_15-ath11k-wowlan-pcie-pme-s2idle.patch`）**：
+* **修复方案（[development/milestones/P3_15/](file://<WORKSPACE>/development/milestones/P3_15/)，`p3_15_ath11k_wowlan_s2idle.patch`）**：
   1. **`irqchip`**：在 GICv3-ITS / ITS MSI parent 添加 `IRQCHIP_SKIP_SET_WAKE`，允许 `enable_irq_wake(184)` 成功武装。
   2. **`pcie-qcom.c` (`Image.gz`)**：新增 `qcom_pcie_set_min_opp()` 与默认 `keep_min_opp_s2idle=true`，在 `!pcie->pci->suspended` 的非 S2RAM `s2idle` 中维持最低 PCIe OPP。
   3. **`ath11k` (`ath11k.ko`, `ath11k_pci.ko`) & `qrtr-mhi.ko`**：默认 `d0_wow=false, keep_d0=false`、`probe`/`pm_prepare` 无条件使能 `00:00.0` 与 `01:00.0` `wakeup`、`ath11k_wmi_wow_enable()` 在 `!d0_wow` 下默认 `pause_iface=0, flags=0x20`；将 `ATH11K_WOW_RETRY_NUM` 由 `3` 增至 `10`，并在 `ath11k_wow_op_suspend()` 完善逆序回滚且返回 `-EBUSY`（不再返回 `1` 引发断网）。
@@ -410,15 +412,27 @@ P3.8 围绕 **R3（USB HS-only）** 与 **R1（显示 DSI PHY AHB `prepare` 生�
   - 冷启动零手动覆盖下完成 3 轮连续 `s2idle` 自动唤醒（C1 ~29s ping `202ms`/`0%` 丢包；C2 ~29s 免先 ping 直接 `ssh` `1225ms` 成功；C3 ~33s 连续再休眠 ping `172ms`/`0%` 丢包），`pmic_pwrkey +0`、`184 (PCIe PME)` `+1/+2/+2`、`cpu0..7 state1/s2idle/usage` `0->3`、`suspend_stats success=3, fail=0`、零 `DEAUTH_LEAVING` 与 MHI 超时。
   - Stage 1 (`PowerSaveMode 3<->0`)、`lxc-webui :6080` (`HTTP 200`) 与 `qcom_battmgr` 缓存耗时 (`0.07–60.21 ms`) 均保持正常；回退方式为仅刷写 `P3_8/p3_8_boot.img` 到 `boot_a` 或切换 Slot `_b`。
 
-### 10.0 P3.16 已完成实机验收项 (`PASS`)
+### 10.0-F P3.17 VPU2.0 (`qcom-iris` 解码)、Adreno 730 900MHz 与全功能 USB 2.0 (`TASK-20261127-123500`, `PASS`)
+* **基线与归档**：分支 `ai/task-20261127-123500`（最终提交 `fbb5b822036b2d955b2ecef22f61dadd2c04b0a2`），归档至 [development/milestones/P3_17/](file://<WORKSPACE>/development/milestones/P3_17/)。
+* **VPU2.0 `qcom-iris` 硬件解码 (`PASS`, 编码暂缓)**：
+  * 修复 `extract_vendor_vpu.py` 中 EROFS `COMPACTED_2B + BIG_PCLUSTER` 跨 pack `pblk` 解析缺陷并加入 MBN SHA-384 段哈希强校验，自原厂 `vendor.img` 提取完整签名 `vpu20_4v.mbn`（`2,023,560 B`，SHA-256 `2d3714d7e99c63c08aeca929f95a2e6a6fe0a19971960e67191c5225fb2f0c86`，19/19 ELF 段 `MATCH=True`）。
+  * DTS `&iris` 补齐 `dma-coherent`、`SLAVE_EBI1` 与 `RPMHPD_MXC`；`qcom-iris` 补齐 SM8450/SM8475 HFI Gen2 v1 解码兼容修复（跳过 `OPB_ENABLE`/`PAUSE`、`RESUME` 无载荷、`BUF_COMV` 用 `iris_vpu_dec_comv_size`、移除 `CB_NON_SECURE` 标志与 `set_num_comv`、DRC `HFI_BUF_FW_FLAG_LAST` 走 `drc_last`）。
+  * 实机冷启动自动加载 `qcom_iris`（`/dev/video0`），1080p 3s@30fps `ffmpeg` V4L2 M2M 解码：`h264_v4l2m2m` 90 帧 (`7.2x`)、`hevc_v4l2m2m` 90 帧 (`4.71x`)、`vp9_v4l2m2m` 91 帧 (`9.04x`)，空闲后 `runtime_status=suspended`、`video_cc_mvs0_gdsc=off-0`、`video_cc_mvs0c_gdsc=off-0`、`mxc=off-0`；`/dev/video1` 编码在 SM8475 `vpu20_4v` 上触发 TZ 复位（含 DPB 拆包试修仍复位），已在 `iris_probe.c` 对 `&sm8450_data` 禁用 `/dev/video1` 注册以免用户态误触，留待 P3.18 排查。
+* **Adreno 730 900 MHz (`PASS`)**：
+  * DTS `&gpu` 内先 `/delete-node/ opp-table;` 再定义 `sm8475_gpu_opp_table`（解决未删旧节点合并成 23 档导致 `a6xx_hfi_send_perf_table` 栈上 `msg.gx_votes[16]` 溢出的根因），完整启用 13 档 SM8475 OPP（`220..900 MHz`）。实测 `vkcube-wayland` 负载下 `cur_freq=900000000` Hz，Turnip Adreno 730 (Vulkan 1.4.318) / FD730 (OpenGL 4.6 / ES 3.2) 正常，空闲 `gpu/gmu=suspended`、`off-0`、0 GMU/HFI/ARC 报错。
+* **全功能 USB 2.0 (`PASS`)**：
+  * 固化 `&usb_1` HS-only + `qcom,select-utmi-as-pipe-clk` + `snps,usb2-lpm-disable`/`snps,usb2-gadget-lpm-disable`（`gcc_usb3_prim_phy_pipe_clk=0/0`）；`dwc3_qcom_suspend()` 以 `dwc3_qcom_is_host(qcom)` 门控 `PWR_EVNT_LPM_IN_L2_MASK` 检查；启用 11 个 USB Host `.ko` 及 ConfigFS `F_HID`/`F_UAC2`。实测 USB NCM `iperf3 -P 4 -t 15` TX `311/309 Mbps`、RX `349/346 Mbps` (0 重传)，全部 11 个 USB 模块 `modprobe`/卸载通过，`rtc0` 无人值守 `s2idle` 与 `deep` 休眠唤醒零 `HS-PHY not in L2`、零 PCIe AER（物理 OTG 外设实插待用户手动复核）。
+
+### 10.0 P3.16 已完成实机验收项 (`TASK-20261127-015000`, `PASS`)
 * **原生 PCIe ASPM L1 + L1.1 收敛（替代用户态 `performance` 临时规避）**：
-  * 移除 `acepro-pcie-aspm.service` 与 `90-acepro-pcie-aspm.rules`，改由 `pcie-qcom.c` `qcom_pcie_set_slot_cap()` 清除 `HPC|HPS` 并由 `qcom_pcie_clear_aspm_l1_2()` (`disable_l1_2=true`) 屏蔽易触发 `AER [5] SDES` 的 `L1.2`，保留 `ASPM L1 + L1.1`。
-  * Phosh `PowerSaveMode 3<->0` 与 30s `power_save on` 实测 `L1`/`L1.1` 稳定递增、`L1.2=0`、零 `AER SDES`，`iperf3` 无吞吐回退。
+  * 移除 `/etc/systemd/system/acepro-pcie-aspm.service` 与 `/etc/udev/rules.d/90-acepro-pcie-aspm.rules`（备份于 `/root/p3_15_aspm_backup/`）。
+  * `drivers/pci/controller/dwc/pcie-qcom.c`：`qcom_pcie_set_slot_cap()` 在无 `supports-hotplug` 时清除 `PCI_EXP_SLTCAP_HPC | PCI_EXP_SLTCAP_HPS`；`qcom_pcie_clear_aspm_l1_2()`（`disable_l1_2=true`）屏蔽导致 WCN6855 触发 `AER [5] SDES (Surprise Down)` 链路复位的 `L1.2`，保留 `ASPM L1` 与 `L1.1`（`L1SubCtl1: PCI-PM_L1.1+ ASPM_L1.1+ L1.2-`）。
+  * Phosh (`UID 1001`) `PowerSaveMode 3<->0` 与 `power_save on` 30s 实测：`L1` `102->306`、`L1.1` `87->289`、`L1.2` `0->0`，零 `AER SDES`；`iperf3` (`power_save on`) TCP `-P 4` DEV RX `138` Mbps / DEV TX `263` Mbps 无吞吐回退。
 * **原厂 BDF / `regdb.bin` 与 `L2 + PEWAKE#` 边界结论**：
-  * 采用原厂 `regdb.bin`（24,278 B）；`bdwlan.b0c` 在 `WLAN.HSP.1.1` / `2.0` 上均触发 `MHI_CB_EE_RDDM`，维持上游 `amss.bin`/`m3.bin`/`board-2.bin`。
-  * `allow_l2_wow=1` 下 `skip_perst_on_wow=0` 会引发 `msmgpio 96` 风暴、`skip_perst_on_wow=1` 下 `WLAN.HSP.1.1` 不拉低 `PEWAKE#`，默认保持 `allow_l2_wow=N`（`PCIe PME` 唤醒）。
+  * 自 ColorOS H.25 `odm.img` 提取 `bdwlan.b0c` 与 `regdb.bin`（24,278 B，`b793d72b...`）：`regdb.bin` 干净加载并采用；`bdwlan.b0c` 在上游 `WLAN.HSP.1.1` (`3.6510.37`) 下载后崩溃 (`MHI_CB_EE_RDDM`)，搭配原厂 `modem.img` `amss20.bin` (`WLAN.HSP.2.0`) 则在 WMI 阶段因监管信息不兼容 (`-22`) 触发 `RDDM`，维持上游 `amss.bin`/`m3.bin`/`board-2.bin` + 原厂 `regdb.bin`。
+  * `allow_l2_wow=1` 实测证明 `skip_perst_on_wow=0` 会引发 `msmgpio 96` 电平风暴（20,826 次），`skip_perst_on_wow=1` 下 `WLAN.HSP.1.1` 在 L2 不主动拉低 `PEWAKE#`，故默认保持 `allow_l2_wow=N`（Branch B：`PCIe PME` IRQ 186 唤醒）。
 * **PMK8350 硬件 RTC & 非回归**：
-  * 启用 `&pmk8350_rtc { status = "okay"; };`（`CONFIG_RTC_DRV_PM8XXX=y`），通过 8s `s2idle` 与 15s `deep` S2R 定时唤醒；3 轮 `s2idle`、60s Wi-Fi + BT 共存压测、`acepro-idle-suspend`/`lxc-webui`/`qcom_battmgr`/R1/R2/R3 全部通过。
+  * DTS 启用 `&pmk8350_rtc { status = "okay"; };`（`CONFIG_RTC_DRV_PM8XXX=y`），`rtc0` 通过 8s `s2idle` 与 15s `deep` S2R 定时自动唤醒（`pm8xxx_rtc_alarm` `0->1`）；3 轮冷启动 `s2idle`（`suspend_stats success=3 fail=0`）、60s Wi-Fi + BT 扫描并发压测（`174.5` Mbps 聚合、零断连/AER）、`acepro-idle-suspend.service`/`lxc-webui` (`:6080 HTTP 200`)/`qcom_battmgr` 缓存（`0.00s`）/R1/R2/R3 全部通过。
 
 ### 10.1 P3.9-R2 已完成实机验收项 (`TASK-20261120-010302`, `PASS`)
 * **根因修复**：在 `a6xx_gmu.c` 与 `a6xx_hfi.c` 修复 `a6xx_hfi_irq()`/`a6xx_gmu_irq()` 掩码过滤与 `IRQ_NONE` 返回、`a6xx_gmu_irq_disable()`/`a6xx_gmu_resume()` posted-write readback 刷新、`a6xx_hfi_queue_read()` `dma_rmb()` 与 `a6xx_hfi_wait_for_msg_interrupt()` `rspq` 非空轮询。
@@ -457,6 +471,8 @@ P3.8 围绕 **R3（USB HS-only）** 与 **R1（显示 DSI PHY AHB `prepare` 生�
 * **5G 基带与移动蜂窝网络 (Cellular / Modem)**：`qcom_q6v5_pas` + IPA + ModemManager（暂不作为近期目标）。
 * **快速充电协议补全 (SuperVOOC / UFCS)**：当前维持标准 5V/9V USB-PD 充电，150W SuperVOOC 暂不作为近期目标。
 * **屏下指纹与安全增强 (Biometrics)**：汇顶光学屏下指纹 + TrustZone QSEE/TEE。
+* **CDSP / Hexagon NPU (`remoteproc_cdsp`, 暂缓 / 待开发)**：DT 节点 `remoteproc_cdsp` @ `32300000`（`/dev/fastrpc-cdsp`），原厂固件 `cdsp.mdt` + `cdsp.b00..b17` 位于 `modem.img`；常规桌面与视频解码负载暂不使用，且需额外验证 S2R/功耗收敛，故本阶段暂缓。
+* **VPU2.0 硬件编码 (`/dev/video1`, 暂缓)**：`qcom-iris` 在 `&sm8450_data` 上已稳定启用硬件解码，编码路径触发 TZ 复位留待后续 P3.18 专项排查。
 
 ---
 
