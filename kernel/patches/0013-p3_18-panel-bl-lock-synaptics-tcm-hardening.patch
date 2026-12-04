@@ -1,0 +1,488 @@
+From 329727832a3a132418d2cd5cc68f8aa720686e4d Mon Sep 17 00:00:00 2001
+From: AcePro Builder <builder@localhost>
+Date: Fri, 4 Dec 2026 22:07:13 +0900
+Subject: [PATCH] P3.18: harden panel-boe-rm692e5 backlight locking and
+ synaptics_tcm SPI/IRQ/resume
+
+---
+ drivers/gpu/drm/panel/panel-boe-rm692e5.c |  53 +++++++-
+ drivers/input/touchscreen/synaptics_tcm.c | 154 +++++++++++++++++-----
+ drivers/input/touchscreen/synaptics_tcm.h |   3 +
+ 3 files changed, 169 insertions(+), 41 deletions(-)
+
+diff --git a/drivers/gpu/drm/panel/panel-boe-rm692e5.c b/drivers/gpu/drm/panel/panel-boe-rm692e5.c
+index 80c00e5ef..ef0142f60 100644
+--- a/drivers/gpu/drm/panel/panel-boe-rm692e5.c
++++ b/drivers/gpu/drm/panel/panel-boe-rm692e5.c
+@@ -8,6 +8,7 @@
+ #include <linux/delay.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/regulator/consumer.h>
+ 
+ #include <video/mipi_display.h>
+@@ -31,6 +32,9 @@ struct boe_rm692e5 {
+ 	struct gpio_desc *vddr_aod_en_gpio;
+ 	struct regulator *vddio;
+ 	struct regulator *vci;
++	struct mutex lock;
++	bool prepared;
++	u16 cached_brightness;
+ };
+ 
+ static inline struct boe_rm692e5 *to_boe_rm692e5(struct drm_panel *panel)
+@@ -332,6 +336,9 @@ static int boe_rm692e5_disable(struct drm_panel *panel)
+ 	struct mipi_dsi_device *dsi = ctx->dsi;
+ 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = dsi };
+ 
++	mutex_lock(&ctx->lock);
++	ctx->prepared = false;
++
+ 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+ 
+ 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfe, 0x00);
+@@ -340,6 +347,7 @@ static int boe_rm692e5_disable(struct drm_panel *panel)
+ 	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
+ 	mipi_dsi_msleep(&dsi_ctx, 100);
+ 
++	mutex_unlock(&ctx->lock);
+ 	return dsi_ctx.accum_err;
+ }
+ 
+@@ -348,9 +356,12 @@ static int boe_rm692e5_prepare(struct drm_panel *panel)
+ 	struct boe_rm692e5 *ctx = to_boe_rm692e5(panel);
+ 	int ret;
+ 
++	mutex_lock(&ctx->lock);
+ 	ret = boe_rm692e5_power_on(ctx);
+-	if (ret < 0)
++	if (ret < 0) {
++		mutex_unlock(&ctx->lock);
+ 		return ret;
++	}
+ 
+ 	boe_rm692e5_reset(ctx);
+ 	usleep_range(1000, 2000);
+@@ -359,10 +370,14 @@ static int boe_rm692e5_prepare(struct drm_panel *panel)
+ 	if (ret < 0)
+ 		goto err_off;
+ 
++	ctx->prepared = true;
++	mutex_unlock(&ctx->lock);
+ 	return 0;
+ 
+ err_off:
+ 	boe_rm692e5_power_off(ctx);
++	ctx->prepared = false;
++	mutex_unlock(&ctx->lock);
+ 	return ret;
+ }
+ 
+@@ -370,7 +385,10 @@ static int boe_rm692e5_unprepare(struct drm_panel *panel)
+ {
+ 	struct boe_rm692e5 *ctx = to_boe_rm692e5(panel);
+ 
++	mutex_lock(&ctx->lock);
++	ctx->prepared = false;
+ 	boe_rm692e5_power_off(ctx);
++	mutex_unlock(&ctx->lock);
+ 	return 0;
+ }
+ 
+@@ -444,11 +462,19 @@ static const struct drm_panel_funcs boe_rm692e5_panel_funcs = {
+ 
+ static int boe_rm692e5_bl_update_status(struct backlight_device *bl)
+ {
+-	struct mipi_dsi_device *dsi = bl_get_data(bl);
++	struct boe_rm692e5 *ctx = bl_get_data(bl);
++	struct mipi_dsi_device *dsi = ctx->dsi;
+ 	u16 brightness = backlight_get_brightness(bl);
+ 	const u8 page0 = 0x00;
+ 	int ret;
+ 
++	mutex_lock(&ctx->lock);
++	ctx->cached_brightness = brightness;
++	if (!ctx->prepared) {
++		mutex_unlock(&ctx->lock);
++		return 0;
++	}
++
+ 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+ 
+ 	ret = mipi_dsi_dcs_write(dsi, 0xfe, &page0, sizeof(page0));
+@@ -458,16 +484,25 @@ static int boe_rm692e5_bl_update_status(struct backlight_device *bl)
+ 	ret = mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
+ out:
+ 	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
++	mutex_unlock(&ctx->lock);
+ 	return ret < 0 ? ret : 0;
+ }
+ 
+ static int boe_rm692e5_bl_get_brightness(struct backlight_device *bl)
+ {
+-	struct mipi_dsi_device *dsi = bl_get_data(bl);
++	struct boe_rm692e5 *ctx = bl_get_data(bl);
++	struct mipi_dsi_device *dsi = ctx->dsi;
+ 	const u8 page0 = 0x00;
+ 	u16 brightness;
+ 	int ret;
+ 
++	mutex_lock(&ctx->lock);
++	if (!ctx->prepared) {
++		brightness = ctx->cached_brightness;
++		mutex_unlock(&ctx->lock);
++		return brightness;
++	}
++
+ 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
+ 
+ 	ret = mipi_dsi_dcs_write(dsi, 0xfe, &page0, sizeof(page0));
+@@ -477,6 +512,7 @@ static int boe_rm692e5_bl_get_brightness(struct backlight_device *bl)
+ 	ret = mipi_dsi_dcs_get_display_brightness_large(dsi, &brightness);
+ out:
+ 	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
++	mutex_unlock(&ctx->lock);
+ 	return ret < 0 ? ret : brightness;
+ }
+ 
+@@ -486,16 +522,16 @@ static const struct backlight_ops boe_rm692e5_bl_ops = {
+ };
+ 
+ static struct backlight_device *
+-boe_rm692e5_create_backlight(struct mipi_dsi_device *dsi)
++boe_rm692e5_create_backlight(struct boe_rm692e5 *ctx)
+ {
+-	struct device *dev = &dsi->dev;
++	struct device *dev = &ctx->dsi->dev;
+ 	const struct backlight_properties props = {
+ 		.type = BACKLIGHT_RAW,
+ 		.brightness = 1638,
+ 		.max_brightness = 4095,
+ 	};
+ 
+-	return devm_backlight_device_register(dev, dev_name(dev), dev, dsi,
++	return devm_backlight_device_register(dev, dev_name(dev), dev, ctx,
+ 					      &boe_rm692e5_bl_ops, &props);
+ }
+ 
+@@ -538,6 +574,9 @@ static int boe_rm692e5_probe(struct mipi_dsi_device *dsi)
+ 				     "Failed to get vddr-aod-en-gpios\n");
+ 
+ 	ctx->dsi = dsi;
++	mutex_init(&ctx->lock);
++	ctx->prepared = false;
++	ctx->cached_brightness = 1638;
+ 	mipi_dsi_set_drvdata(dsi, ctx);
+ 
+ 	dsi->lanes = 4;
+@@ -548,7 +587,7 @@ static int boe_rm692e5_probe(struct mipi_dsi_device *dsi)
+ 
+ 	ctx->panel.prepare_prev_first = true;
+ 
+-	ctx->panel.backlight = boe_rm692e5_create_backlight(dsi);
++	ctx->panel.backlight = boe_rm692e5_create_backlight(ctx);
+ 	if (IS_ERR(ctx->panel.backlight))
+ 		return dev_err_probe(dev, PTR_ERR(ctx->panel.backlight),
+ 				     "Failed to create backlight\n");
+diff --git a/drivers/input/touchscreen/synaptics_tcm.c b/drivers/input/touchscreen/synaptics_tcm.c
+index 93a2c22a4..dbf6c22f1 100644
+--- a/drivers/input/touchscreen/synaptics_tcm.c
++++ b/drivers/input/touchscreen/synaptics_tcm.c
+@@ -47,9 +47,9 @@ static int synaptics_tcm_power_on(struct synaptics_tcm_core *ts)
+ 				regulator_disable(ts->vdd);
+ 			return ret;
+ 		}
+-	} else if (ts->avdd_gpio) {
+-		gpiod_set_value_cansleep(ts->avdd_gpio, 1);
+ 	}
++	if (ts->avdd_gpio)
++		gpiod_set_value_cansleep(ts->avdd_gpio, 1);
+ 
+ 	msleep(ts->power_delay_ms ? ts->power_delay_ms : 200);
+ 
+@@ -66,10 +66,12 @@ static int synaptics_tcm_power_on(struct synaptics_tcm_core *ts)
+ 
+ static void synaptics_tcm_power_off(struct synaptics_tcm_core *ts)
+ {
++	if (ts->reset_gpio)
++		gpiod_set_value_cansleep(ts->reset_gpio, ts->reset_on_state);
++	if (ts->avdd_gpio)
++		gpiod_set_value_cansleep(ts->avdd_gpio, 0);
+ 	if (ts->avdd)
+ 		regulator_disable(ts->avdd);
+-	else if (ts->avdd_gpio)
+-		gpiod_set_value_cansleep(ts->avdd_gpio, 0);
+ 	if (ts->vdd)
+ 		regulator_disable(ts->vdd);
+ }
+@@ -227,7 +229,7 @@ static int synaptics_tcm_read_cmd_resp(struct synaptics_tcm_core *ts,
+ 
+ static int synaptics_tcm_identify_chip(struct synaptics_tcm_core *ts)
+ {
+-	int ret;
++	int ret, attempt;
+ 	struct synaptics_tcm_v1_message_header header;
+ 	struct synaptics_tcm_identification_info chipid;
+ 
+@@ -242,9 +244,17 @@ static int synaptics_tcm_identify_chip(struct synaptics_tcm_core *ts)
+ 		return ret;
+ 	}
+ 
+-	ret = synaptics_tcm_read_header(ts, (unsigned char *)&header);
+-	if (ret)
+-		return ret;
++	msleep(20);
++
++	for (attempt = 0; attempt < 4; attempt++) {
++		if (attempt > 0)
++			msleep(15);
++		ret = synaptics_tcm_read_header(ts, (unsigned char *)&header);
++		if (ret)
++			return ret;
++		if (header.marker == SYNAPTICS_TCM_V1_MESSAGE_MARKER)
++			break;
++	}
+ 
+ 	if (header.marker != SYNAPTICS_TCM_V1_MESSAGE_MARKER) {
+ 		dev_warn(ts->dev, "Invalid header marker 0x%x\n", header.marker);
+@@ -255,6 +265,12 @@ static int synaptics_tcm_identify_chip(struct synaptics_tcm_core *ts)
+ 	    header.code == REPORT_HBP_ACTIVE_FRAME) {
+ 		unsigned int len = get_unaligned_le16(header.length);
+ 
++		if (len > SYNAPTICS_TCM_MAX_PAYLOAD_LEN) {
++			dev_warn(ts->dev, "IDENTIFY payload length %u exceeds max\n",
++				 len);
++			return -EIO;
++		}
++
+ 		if (len > sizeof(chipid)) {
+ 			unsigned char *buf = kzalloc(len, GFP_KERNEL);
+ 
+@@ -694,24 +710,53 @@ static irqreturn_t synaptics_tcm_irq(int irq, void *data)
+ 	struct synaptics_tcm_v1_message_header header;
+ 	struct synaptics_tcm_core *ts = data;
+ 
++	mutex_lock(&ts->io_lock);
++
+ 	ret = synaptics_tcm_read_header(ts, (unsigned char *)&header);
+ 	if (ret) {
+-		dev_err(ts->dev, "Failed to read header: %d\n", ret);
+-		return IRQ_NONE;
++		dev_warn_ratelimited(ts->dev, "Failed to read header: %d\n", ret);
++		mutex_unlock(&ts->io_lock);
++		msleep(5);
++		return IRQ_HANDLED;
+ 	}
+ 
+-	payload_length = get_unaligned_le16(header.length);
++	if (header.marker != SYNAPTICS_TCM_V1_MESSAGE_MARKER) {
++		dev_warn_ratelimited(ts->dev,
++				     "Invalid IRQ header marker 0x%02x code=0x%02x\n",
++				     header.marker, header.code);
++		mutex_unlock(&ts->io_lock);
++		msleep(5);
++		return IRQ_HANDLED;
++	}
+ 
++	payload_length = get_unaligned_le16(header.length);
++	if (payload_length > SYNAPTICS_TCM_MAX_PAYLOAD_LEN) {
++		dev_warn_ratelimited(ts->dev,
++				     "Payload length %u exceeds max (code=0x%02x)\n",
++				     payload_length, header.code);
++		mutex_unlock(&ts->io_lock);
++		msleep(5);
++		return IRQ_HANDLED;
++	}
+ 
+ 	if (payload_length > 0) {
+ 		payload = kzalloc(payload_length, GFP_KERNEL);
+-		if (!payload)
+-			return IRQ_NONE;
++		if (!payload) {
++			dev_warn_ratelimited(ts->dev,
++					     "Failed to allocate payload (%u bytes)\n",
++					     payload_length);
++			mutex_unlock(&ts->io_lock);
++			msleep(5);
++			return IRQ_HANDLED;
++		}
+ 		ret = synaptics_tcm_continue_read(ts, payload_length, payload);
+ 		if (ret) {
+-			dev_err(ts->dev, "Failed to read payload: %d\n", ret);
++			dev_warn_ratelimited(ts->dev, "Failed to read payload: %d\n",
++					     ret);
+ 			kfree(payload);
+-			return IRQ_NONE;
++			mutex_unlock(&ts->io_lock);
++			msleep(5);
++			return IRQ_HANDLED;
+ 		}
+ 	}
+ 
+@@ -726,6 +771,7 @@ static irqreturn_t synaptics_tcm_irq(int irq, void *data)
+ 	}
+ 
+ 	kfree(payload);
++	mutex_unlock(&ts->io_lock);
+ 	return IRQ_HANDLED;
+ }
+ 
+@@ -829,6 +875,7 @@ int synaptics_tcm_probe(struct device *dev, int irq,
+ 	ts->dev = dev;
+ 	ts->irq = irq;
+ 	ts->bus = bus_ops;
++	mutex_init(&ts->io_lock);
+ 	dev_set_drvdata(dev, ts);
+ 
+ 	synaptics_tcm_parse_dt(dev, ts);
+@@ -875,7 +922,7 @@ int synaptics_tcm_probe(struct device *dev, int irq,
+ 	if (ts->max_y == 0)
+ 		ts->max_y = 27800;
+ 
+-		ret = synaptics_tcm_preserve_touch_report_config(ts);
++	ret = synaptics_tcm_preserve_touch_report_config(ts);
+ 	if (ret)
+ 		dev_warn(dev, "touch report config fetch failed: %d\n", ret);
+ 
+@@ -885,7 +932,11 @@ int synaptics_tcm_probe(struct device *dev, int irq,
+ 		return ret;
+ 	}
+ 
+-		ret = devm_request_threaded_irq(dev, ts->irq, NULL, synaptics_tcm_irq,
++	ret = synaptics_tcm_enable_report(ts, REPORT_TOUCH, true);
++	if (ret)
++		dev_warn(dev, "enable touch report failed: %d\n", ret);
++
++	ret = devm_request_threaded_irq(dev, ts->irq, NULL, synaptics_tcm_irq,
+ 					IRQF_ONESHOT | IRQF_TRIGGER_LOW,
+ 					"synaptics-tcm", ts);
+ 	if (ret) {
+@@ -893,10 +944,6 @@ int synaptics_tcm_probe(struct device *dev, int irq,
+ 		return ret;
+ 	}
+ 
+-		ret = synaptics_tcm_enable_report(ts, REPORT_TOUCH, true);
+-	if (ret)
+-		dev_warn(dev, "enable touch report failed: %d\n", ret);
+-
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(synaptics_tcm_probe);
+@@ -908,38 +955,77 @@ static int __maybe_unused synaptics_tcm_suspend(struct device *dev)
+ 		return 0;
+ 
+ 	disable_irq(ts->irq);
++	mutex_lock(&ts->io_lock);
+ 	if (ts->input && ts->active_slots)
+ 		synaptics_tcm_report_input(ts, NULL, MAX_TOUCH_OBJECTS);
+ 	synaptics_tcm_enable_report(ts, REPORT_TOUCH, false);
+ 	synaptics_tcm_power_off(ts);
++	mutex_unlock(&ts->io_lock);
+ 	return 0;
+ }
+ 
+ static int __maybe_unused synaptics_tcm_resume(struct device *dev)
+ {
+ 	struct synaptics_tcm_core *ts = dev_get_drvdata(dev);
+-	int ret;
++	int ret = 0;
++	int attempt;
++	bool powered = false;
++
+ 	if (!ts)
+ 		return 0;
+ 
+-	ret = synaptics_tcm_power_on(ts);
+-	if (ret)
+-		dev_warn(dev, "resume power on failed: %d\n", ret);
++	mutex_lock(&ts->io_lock);
++	for (attempt = 0; attempt < 3; attempt++) {
++		if (attempt > 0) {
++			dev_warn(dev, "Retrying touch resume (%d/3)\n", attempt + 1);
++			msleep(50);
++		}
+ 
+-	ret = synaptics_tcm_identify_chip(ts);
+-	if (ret)
+-		dev_warn(dev, "resume identify chip failed: %d\n", ret);
++		ret = synaptics_tcm_power_on(ts);
++		if (ret) {
++			dev_warn(dev, "resume power on failed: %d\n", ret);
++			continue;
++		}
++		powered = true;
+ 
+-	ret = synaptics_tcm_get_fw_config(ts);
+-	if (ret)
+-		dev_warn(dev, "resume get fw config failed: %d\n", ret);
++		ret = synaptics_tcm_identify_chip(ts);
++		if (ret) {
++			dev_warn(dev, "resume identify chip failed: %d\n", ret);
++			goto retry_off;
++		}
++
++		ret = synaptics_tcm_get_fw_config(ts);
++		if (ret) {
++			dev_warn(dev, "resume get fw config failed: %d\n", ret);
++			goto retry_off;
++		}
++
++		ret = synaptics_tcm_preserve_touch_report_config(ts);
++		if (ret) {
++			dev_warn(dev, "resume preserve touch config failed: %d\n", ret);
++			goto retry_off;
++		}
++
++		ret = synaptics_tcm_enable_report(ts, REPORT_TOUCH, true);
++		if (ret) {
++			dev_warn(dev, "resume enable touch report failed: %d\n", ret);
++			goto retry_off;
++		}
++
++		break;
++
++retry_off:
++		if (powered) {
++			synaptics_tcm_power_off(ts);
++			powered = false;
++		}
++	}
+ 
+-	ret = synaptics_tcm_preserve_touch_report_config(ts);
+ 	if (ret)
+-		dev_warn(dev, "resume preserve touch config failed: %d\n", ret);
++		dev_err(dev, "touch resume failed after 3 attempts: %d\n", ret);
+ 
++	mutex_unlock(&ts->io_lock);
+ 	enable_irq(ts->irq);
+-	synaptics_tcm_enable_report(ts, REPORT_TOUCH, true);
+ 	return 0;
+ }
+ 
+diff --git a/drivers/input/touchscreen/synaptics_tcm.h b/drivers/input/touchscreen/synaptics_tcm.h
+index bce9a608b..30768f361 100644
+--- a/drivers/input/touchscreen/synaptics_tcm.h
++++ b/drivers/input/touchscreen/synaptics_tcm.h
+@@ -7,8 +7,10 @@
+ #ifndef __SYNAPTICS_TCM_H_
+ #define __SYNAPTICS_TCM_H_
+ 
++#include <linux/mutex.h>
+ #include <linux/pm.h>
+ #include <linux/input/touchscreen.h>
++#define SYNAPTICS_TCM_MAX_PAYLOAD_LEN 4096
+ #define SYNAPTICS_TCM_V1_MESSAGE_PADDING 0x5a
+ #define SYNAPTICS_TCM_V1_MESSAGE_MARKER 0xa5
+ 
+@@ -129,6 +131,7 @@ struct synaptics_tcm_bus_ops {
+ struct synaptics_tcm_core {
+ 	struct device *dev;
+ 	struct synaptics_tcm_bus_ops *bus;
++	struct mutex io_lock;
+ 	struct regulator *avdd;
+ 	struct regulator *vdd;
+ 	struct gpio_desc *reset_gpio;
+-- 
+2.43.0
+

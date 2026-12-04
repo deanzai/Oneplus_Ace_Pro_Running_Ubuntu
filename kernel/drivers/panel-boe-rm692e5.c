@@ -8,6 +8,7 @@
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/regulator/consumer.h>
 
 #include <video/mipi_display.h>
@@ -31,6 +32,9 @@ struct boe_rm692e5 {
 	struct gpio_desc *vddr_aod_en_gpio;
 	struct regulator *vddio;
 	struct regulator *vci;
+	struct mutex lock;
+	bool prepared;
+	u16 cached_brightness;
 };
 
 static inline struct boe_rm692e5 *to_boe_rm692e5(struct drm_panel *panel)
@@ -332,6 +336,9 @@ static int boe_rm692e5_disable(struct drm_panel *panel)
 	struct mipi_dsi_device *dsi = ctx->dsi;
 	struct mipi_dsi_multi_context dsi_ctx = { .dsi = dsi };
 
+	mutex_lock(&ctx->lock);
+	ctx->prepared = false;
+
 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xfe, 0x00);
@@ -340,6 +347,7 @@ static int boe_rm692e5_disable(struct drm_panel *panel)
 	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
 	mipi_dsi_msleep(&dsi_ctx, 100);
 
+	mutex_unlock(&ctx->lock);
 	return dsi_ctx.accum_err;
 }
 
@@ -348,9 +356,12 @@ static int boe_rm692e5_prepare(struct drm_panel *panel)
 	struct boe_rm692e5 *ctx = to_boe_rm692e5(panel);
 	int ret;
 
+	mutex_lock(&ctx->lock);
 	ret = boe_rm692e5_power_on(ctx);
-	if (ret < 0)
+	if (ret < 0) {
+		mutex_unlock(&ctx->lock);
 		return ret;
+	}
 
 	boe_rm692e5_reset(ctx);
 	usleep_range(1000, 2000);
@@ -359,10 +370,14 @@ static int boe_rm692e5_prepare(struct drm_panel *panel)
 	if (ret < 0)
 		goto err_off;
 
+	ctx->prepared = true;
+	mutex_unlock(&ctx->lock);
 	return 0;
 
 err_off:
 	boe_rm692e5_power_off(ctx);
+	ctx->prepared = false;
+	mutex_unlock(&ctx->lock);
 	return ret;
 }
 
@@ -370,7 +385,10 @@ static int boe_rm692e5_unprepare(struct drm_panel *panel)
 {
 	struct boe_rm692e5 *ctx = to_boe_rm692e5(panel);
 
+	mutex_lock(&ctx->lock);
+	ctx->prepared = false;
 	boe_rm692e5_power_off(ctx);
+	mutex_unlock(&ctx->lock);
 	return 0;
 }
 
@@ -444,10 +462,18 @@ static const struct drm_panel_funcs boe_rm692e5_panel_funcs = {
 
 static int boe_rm692e5_bl_update_status(struct backlight_device *bl)
 {
-	struct mipi_dsi_device *dsi = bl_get_data(bl);
+	struct boe_rm692e5 *ctx = bl_get_data(bl);
+	struct mipi_dsi_device *dsi = ctx->dsi;
 	u16 brightness = backlight_get_brightness(bl);
 	const u8 page0 = 0x00;
 	int ret;
+
+	mutex_lock(&ctx->lock);
+	ctx->cached_brightness = brightness;
+	if (!ctx->prepared) {
+		mutex_unlock(&ctx->lock);
+		return 0;
+	}
 
 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 
@@ -458,15 +484,24 @@ static int boe_rm692e5_bl_update_status(struct backlight_device *bl)
 	ret = mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
 out:
 	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+	mutex_unlock(&ctx->lock);
 	return ret < 0 ? ret : 0;
 }
 
 static int boe_rm692e5_bl_get_brightness(struct backlight_device *bl)
 {
-	struct mipi_dsi_device *dsi = bl_get_data(bl);
+	struct boe_rm692e5 *ctx = bl_get_data(bl);
+	struct mipi_dsi_device *dsi = ctx->dsi;
 	const u8 page0 = 0x00;
 	u16 brightness;
 	int ret;
+
+	mutex_lock(&ctx->lock);
+	if (!ctx->prepared) {
+		brightness = ctx->cached_brightness;
+		mutex_unlock(&ctx->lock);
+		return brightness;
+	}
 
 	dsi->mode_flags &= ~MIPI_DSI_MODE_LPM;
 
@@ -477,6 +512,7 @@ static int boe_rm692e5_bl_get_brightness(struct backlight_device *bl)
 	ret = mipi_dsi_dcs_get_display_brightness_large(dsi, &brightness);
 out:
 	dsi->mode_flags |= MIPI_DSI_MODE_LPM;
+	mutex_unlock(&ctx->lock);
 	return ret < 0 ? ret : brightness;
 }
 
@@ -486,16 +522,16 @@ static const struct backlight_ops boe_rm692e5_bl_ops = {
 };
 
 static struct backlight_device *
-boe_rm692e5_create_backlight(struct mipi_dsi_device *dsi)
+boe_rm692e5_create_backlight(struct boe_rm692e5 *ctx)
 {
-	struct device *dev = &dsi->dev;
+	struct device *dev = &ctx->dsi->dev;
 	const struct backlight_properties props = {
 		.type = BACKLIGHT_RAW,
 		.brightness = 1638,
 		.max_brightness = 4095,
 	};
 
-	return devm_backlight_device_register(dev, dev_name(dev), dev, dsi,
+	return devm_backlight_device_register(dev, dev_name(dev), dev, ctx,
 					      &boe_rm692e5_bl_ops, &props);
 }
 
@@ -538,6 +574,9 @@ static int boe_rm692e5_probe(struct mipi_dsi_device *dsi)
 				     "Failed to get vddr-aod-en-gpios\n");
 
 	ctx->dsi = dsi;
+	mutex_init(&ctx->lock);
+	ctx->prepared = false;
+	ctx->cached_brightness = 1638;
 	mipi_dsi_set_drvdata(dsi, ctx);
 
 	dsi->lanes = 4;
@@ -548,7 +587,7 @@ static int boe_rm692e5_probe(struct mipi_dsi_device *dsi)
 
 	ctx->panel.prepare_prev_first = true;
 
-	ctx->panel.backlight = boe_rm692e5_create_backlight(dsi);
+	ctx->panel.backlight = boe_rm692e5_create_backlight(ctx);
 	if (IS_ERR(ctx->panel.backlight))
 		return dev_err_probe(dev, PTR_ERR(ctx->panel.backlight),
 				     "Failed to create backlight\n");

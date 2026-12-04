@@ -1,10 +1,10 @@
 # 一加 Ace Pro (PGP110 / ovaltine) 主线 Linux 移植完整工程指导手册
 
-> **文档版本**：v2.10 (P3.17 里程碑归档：VPU2.0 `qcom-iris` 硬件解码、Adreno 730 900MHz、全功能 USB 2.0 与 CDSP 暂缓定界)  
-> **更新时间**：2026-11-30  
+> **文档版本**：v2.11 (P3.18 里程碑归档：电池息屏定格与解锁触控无响应修复)  
+> **更新时间**：2026-12-04  
 > **目标系统**：Ubuntu Desktop / Phosh Mobile Linux (Linux 7.3.0-rc4 mainline)  
 > **目标机型**：一加 Ace Pro (OnePlus Ace Pro / PGP110 / 内部代号 `ovaltine` / 项目代号 `21841`)  
-> **当前实机运行版本**：**P3.17 基线**（`7.3.0-rc4-ovaltine-p3-7-ufs1+` 内核 `p3_17_boot.img` + `p3_17_vendor_boot.img` + `vpu20_4v.mbn` + `qcom-iris.ko` 硬件解码 + Adreno 730 900MHz 13 档 OPP + 全功能 USB 2.0；归档路径：[development/milestones/P3_17/](file://<WORKSPACE>/development/milestones/P3_17/)）
+> **当前实机运行版本**：**P3.18 基线**（基于 P3.17 `7.3.0-rc4-ovaltine-p3-7-ufs1+`，增量合入 `panel-boe-rm692e5.ko` / `synaptics_tcm.ko` / `synaptics_tcm_spi.ko` 加固、`phoc` `WLR_DRM_NO_ATOMIC=1`、`acepro-idle-suspend.py` 时序与竞态修复及 journald 持久化；归档路径：[development/milestones/P3_18/](file://<WORKSPACE>/development/milestones/P3_18/)）
 
 ---
 
@@ -422,6 +422,20 @@ P3.8 围绕 **R3（USB HS-only）** 与 **R1（显示 DSI PHY AHB `prepare` 生�
   * DTS `&gpu` 内先 `/delete-node/ opp-table;` 再定义 `sm8475_gpu_opp_table`（解决未删旧节点合并成 23 档导致 `a6xx_hfi_send_perf_table` 栈上 `msg.gx_votes[16]` 溢出的根因），完整启用 13 档 SM8475 OPP（`220..900 MHz`）。实测 `vkcube-wayland` 负载下 `cur_freq=900000000` Hz，Turnip Adreno 730 (Vulkan 1.4.318) / FD730 (OpenGL 4.6 / ES 3.2) 正常，空闲 `gpu/gmu=suspended`、`off-0`、0 GMU/HFI/ARC 报错。
 * **全功能 USB 2.0 (`PASS`)**：
   * 固化 `&usb_1` HS-only + `qcom,select-utmi-as-pipe-clk` + `snps,usb2-lpm-disable`/`snps,usb2-gadget-lpm-disable`（`gcc_usb3_prim_phy_pipe_clk=0/0`）；`dwc3_qcom_suspend()` 以 `dwc3_qcom_is_host(qcom)` 门控 `PWR_EVNT_LPM_IN_L2_MASK` 检查；启用 11 个 USB Host `.ko` 及 ConfigFS `F_HID`/`F_UAC2`。实测 USB NCM `iperf3 -P 4 -t 15` TX `311/309 Mbps`、RX `349/346 Mbps` (0 重传)，全部 11 个 USB 模块 `modprobe`/卸载通过，`rtc0` 无人值守 `s2idle` 与 `deep` 休眠唤醒零 `HS-PHY not in L2`、零 PCIe AER（物理 OTG 外设实插待用户手动复核）。
+
+### 10.0-G P3.18 电池息屏定格与解锁触控无响应修复 (`PASS`)
+* **基线与归档**：内核 worktree `ai/task-20261127-123500` 提交 `329727832`（基于 P3.17 `fbb5b8220`），归档至 [development/milestones/P3_18/](file://<WORKSPACE>/development/milestones/P3_18/)。
+* **根因与修复**：
+  1. **`phoc` Legacy DRM**：`/etc/systemd/system/phosh.service.d/override.conf` 注入 `WLR_DRM_NO_ATOMIC=1`，消除 `PowerSaveMode`/刷新率切换时的 `Atomic commit failed: Device or resource busy`。
+  2. **`panel-boe-rm692e5.c`**：增加 `ctx->lock` 互斥锁与 `prepared` / `cached_brightness` 状态门控，熄屏后背光读写不再下发 HS DCS 指令。
+  3. **`synaptics_tcm.{h,c}`**：增加 `io_lock` 串行化 SPI/IRQ/PM 路径；独立控制 `avdd_gpio` 与下电 `reset_gpio`；`identify_chip` 增加 `20ms` 等待、4 次读头重试与 4096B 载荷上限；IRQ 异常路径改返回 `IRQ_HANDLED` + `5ms` 退避（避免 `IRQF_TRIGGER_LOW` 触发内核关停 IRQ）；`probe()` 在注册中断前开启 `REPORT_TOUCH`；`resume()` 增加 3 次掉电重试。
+  4. **`gsd-power` 与 `acepro-idle-suspend.py`**：禁用 `acepro` (UID 1001) 的 `sleep-inactive-battery-type` / `sleep-inactive-ac-type`（设为 `'nothing'`）消除双休眠竞态；`acepro-idle-suspend.py` 改为 `1s` 轮询、`30s` 启动保护、`5s` 唤醒解限、`iw` 调用 `2s` 超时保护，并在唤醒时优先恢复 CPU/uclamp 再写 `iw`。
+  5. **Journald 持久化**：新增 `/etc/systemd/journald.conf.d/10-acepro.conf`（`Storage=persistent`, `SplitMode=none`, `SystemMaxUse=256M`, `SystemMaxFiles=40`）。
+* **实机验收（冷启动 `7.3.0-rc4-ovaltine-p3-7-ufs1+`）**：
+  * 3 个 `.ko`（`panel-boe-rm692e5.ko`、`synaptics_tcm.ko`、`synaptics_tcm_spi.ko`）`vermagic` 精确匹配、SHA256 与宿主机一致。
+  * 10/10 轮 `PowerSaveMode 3 <-> 0` 切换、息屏背光写 `800`/`1638`、`wlr-randr` `120Hz->60Hz->90Hz->120Hz`、`vkcube-wayland` 渲染全部通过（0 `Atomic commit failed`、0 `dpu error`、0 `Synaptics TCM lagging behind`）。
+  * 3 轮 `rtc0 +5s` `s2idle` 休眠唤醒均正常恢复 `touch report config preserved (128 bytes)`；亮屏解限延迟实测 **0.931s**（`<= 1.5s`）；USB3 pipe clk (`0/0`)、Adreno 730 900MHz/`suspended`、`qcom-iris` `/dev/video0`/`suspended`、`qcom_battmgr`、`lxc-webui :6080` (`HTTP 200`) 与 `remoteproc0` (`running`) 均无回归。
+  * **另案观察记录**：冷启动 Boot 0 阶段偶现 `pcieport` AER `[5] SDES` 日志，属既有 Boot 0 PCIe 链路探测现象，不在本次显示/触控修复范围内，留待后续独立跟踪。
 
 ### 10.0 P3.16 已完成实机验收项 (`TASK-20261127-015000`, `PASS`)
 * **原生 PCIe ASPM L1 + L1.1 收敛（替代用户态 `performance` 临时规避）**：
