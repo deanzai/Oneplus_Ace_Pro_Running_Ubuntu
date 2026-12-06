@@ -1,0 +1,134 @@
+From 4cd2262eedc082ea1144dc16453dfec3308d1693 Mon Sep 17 00:00:00 2001
+From: dean <dean@acepro.local>
+Date: Sun, 6 Dec 2026 13:45:20 +0900
+Subject: [PATCH] P3.19: fix ath11k crash-recovery SRNG UAF/NULL-deref panic,
+ thermal double-free, and WoW resume race
+
+---
+ drivers/net/wireless/ath/ath11k/ce.c      | 20 ++++++++++++++++++++
+ drivers/net/wireless/ath/ath11k/core.c    |  6 +++---
+ drivers/net/wireless/ath/ath11k/thermal.c |  3 ++-
+ drivers/net/wireless/ath/ath11k/wow.c     |  9 +++++++++
+ 4 files changed, 34 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/net/wireless/ath/ath11k/ce.c b/drivers/net/wireless/ath/ath11k/ce.c
+index c56dd8a86..2bc8e240d 100644
+--- a/drivers/net/wireless/ath/ath11k/ce.c
++++ b/drivers/net/wireless/ath/ath11k/ce.c
+@@ -288,6 +288,11 @@ static int ath11k_ce_rx_buf_enqueue_pipe(struct ath11k_ce_pipe *pipe,
+ 
+ 	spin_lock_bh(&srng->lock);
+ 
++	if (unlikely(!srng->initialized)) {
++		ret = -ESHUTDOWN;
++		goto exit;
++	}
++
+ 	ath11k_hal_srng_access_begin(ab, srng);
+ 
+ 	if (unlikely(ath11k_hal_srng_src_num_free(ab, srng, false) < 1)) {
+@@ -387,6 +392,11 @@ static int ath11k_ce_completed_recv_next(struct ath11k_ce_pipe *pipe,
+ 
+ 	spin_lock_bh(&srng->lock);
+ 
++	if (unlikely(!srng->initialized)) {
++		ret = -EIO;
++		goto err;
++	}
++
+ 	ath11k_hal_srng_access_begin(ab, srng);
+ 
+ 	desc = ath11k_hal_srng_dst_get_next_entry(ab, srng);
+@@ -472,6 +482,11 @@ static struct sk_buff *ath11k_ce_completed_send_next(struct ath11k_ce_pipe *pipe
+ 
+ 	spin_lock_bh(&srng->lock);
+ 
++	if (unlikely(!srng->initialized)) {
++		skb = ERR_PTR(-EIO);
++		goto err_unlock;
++	}
++
+ 	ath11k_hal_srng_access_begin(ab, srng);
+ 
+ 	desc = ath11k_hal_srng_src_reap_next(ab, srng);
+@@ -752,6 +767,11 @@ int ath11k_ce_send(struct ath11k_base *ab, struct sk_buff *skb, u8 pipe_id,
+ 
+ 	spin_lock_bh(&srng->lock);
+ 
++	if (unlikely(!srng->initialized)) {
++		ret = -ESHUTDOWN;
++		goto err_unlock;
++	}
++
+ 	ath11k_hal_srng_access_begin(ab, srng);
+ 
+ 	if (unlikely(ath11k_hal_srng_src_num_free(ab, srng, false) < 1)) {
+diff --git a/drivers/net/wireless/ath/ath11k/core.c b/drivers/net/wireless/ath/ath11k/core.c
+index 8039124e7..4eba295e0 100644
+--- a/drivers/net/wireless/ath/ath11k/core.c
++++ b/drivers/net/wireless/ath/ath11k/core.c
+@@ -2351,14 +2351,14 @@ static int ath11k_core_reconfigure_on_crash(struct ath11k_base *ab)
+ 
+ 	ret = ath11k_core_qmi_firmware_ready(ab);
+ 	if (ret)
+-		goto err_hal_srng_deinit;
++		goto err_hal_srng_clear;
+ 
+ 	clear_bit(ATH11K_FLAG_RECOVERY, &ab->dev_flags);
+ 
+ 	return 0;
+ 
+-err_hal_srng_deinit:
+-	ath11k_hal_srng_deinit(ab);
++err_hal_srng_clear:
++	ath11k_hal_srng_clear(ab);
+ 	return ret;
+ }
+ 
+diff --git a/drivers/net/wireless/ath/ath11k/thermal.c b/drivers/net/wireless/ath/ath11k/thermal.c
+index 67246b5ca..034ec9456 100644
+--- a/drivers/net/wireless/ath/ath11k/thermal.c
++++ b/drivers/net/wireless/ath/ath11k/thermal.c
+@@ -221,10 +221,11 @@ void ath11k_thermal_unregister(struct ath11k_base *ab)
+ 	for (i = 0; i < ab->num_radios; i++) {
+ 		pdev = &ab->pdevs[i];
+ 		ar = pdev->ar;
+-		if (!ar)
++		if (!ar || !ar->thermal.cdev)
+ 			continue;
+ 
+ 		sysfs_remove_link(&ar->hw->wiphy->dev.kobj, "cooling_device");
+ 		thermal_cooling_device_unregister(ar->thermal.cdev);
++		ar->thermal.cdev = NULL;
+ 	}
+ }
+diff --git a/drivers/net/wireless/ath/ath11k/wow.c b/drivers/net/wireless/ath/ath11k/wow.c
+index 5d9415431..65bb9629a 100644
+--- a/drivers/net/wireless/ath/ath11k/wow.c
++++ b/drivers/net/wireless/ath/ath11k/wow.c
+@@ -863,6 +863,14 @@ int ath11k_wow_op_resume(struct ieee80211_hw *hw)
+ 
+ exit:
+ 	if (ret) {
++		if (test_bit(ATH11K_FLAG_CRASH_FLUSH, &ar->ab->dev_flags) ||
++		    test_bit(ATH11K_FLAG_RECOVERY, &ar->ab->dev_flags)) {
++			ath11k_warn(ar->ab,
++				    "firmware crash detected during wow resume, deferring recovery to reset worker\n");
++			ret = 0;
++			goto out_unlock;
++		}
++
+ 		switch (ar->state) {
+ 		case ATH11K_STATE_ON:
+ 			ar->state = ATH11K_STATE_RESTARTING;
+@@ -880,6 +888,7 @@ int ath11k_wow_op_resume(struct ieee80211_hw *hw)
+ 		}
+ 	}
+ 
++out_unlock:
+ 	mutex_unlock(&ar->conf_mutex);
+ 	return ret;
+ }
+-- 
+2.43.0
+
