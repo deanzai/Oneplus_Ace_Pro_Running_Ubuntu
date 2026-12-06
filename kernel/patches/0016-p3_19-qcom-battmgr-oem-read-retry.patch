@@ -1,0 +1,83 @@
+From 00b1e382a461c2831c013935e3134ce5af818908 Mon Sep 17 00:00:00 2001
+From: dean <dean@acepro.local>
+Date: Sun, 6 Dec 2026 20:06:32 +0900
+Subject: [PATCH 3/4] P3.19: allow retries on transient qcom_battmgr 0x10000
+ OEM read timeouts
+
+---
+ drivers/power/supply/qcom_battmgr.c | 27 ++++++++++++++++++---------
+ 1 file changed, 18 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
+index bbcf94a1b..a8661221e 100644
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -194,6 +194,7 @@ enum oplus_power_supply_usb_type {
+ #define OEM_OPCODE_READ_BUFFER         0x10000
+ #define PPS_OPCODE_READ_BUFFER         0x10004
+ #define OEM_READ_BUF_MAX               128
++#define OEM_READ_BUF_MAX_INIT_FAILS    10
+ #define PPS_PDO_MAX                    7
+ #define AICL_POINT_VOL_9V_MV           7600
+ #define AICL_POINT_VOL_5V_MV           4500
+@@ -508,7 +509,7 @@ struct qcom_battmgr {
+         /* Oplus OEM read buffer for fuel gauge data */
+         bool oem_read_buf_valid;
+         bool oem_read_buf_supported;
+-        bool oem_read_buf_tried;
++        unsigned int oem_read_buf_fail_count;
+         unsigned long oem_last_update;
+         struct work_struct oem_read_work;
+         u32 oem_read_buf[OEM_READ_BUF_MAX];
+@@ -1537,7 +1538,8 @@ static int qcom_battmgr_read_buffer_opcode(struct qcom_battmgr *battmgr, u32 opc
+         int ret;
+ 
+         if (opcode == OEM_OPCODE_READ_BUFFER &&
+-            battmgr->oem_read_buf_tried && !battmgr->oem_read_buf_supported)
++            !battmgr->oem_read_buf_supported &&
++            battmgr->oem_read_buf_fail_count >= OEM_READ_BUF_MAX_INIT_FAILS)
+                 return -EOPNOTSUPP;
+ 
+         mutex_lock(&battmgr->oem_read_lock);
+@@ -1550,24 +1552,31 @@ static int qcom_battmgr_read_buffer_opcode(struct qcom_battmgr *battmgr, u32 opc
+         if (ret < 0) {
+                 battmgr->active_read_opcode = 0;
+                 mutex_unlock(&battmgr->oem_read_lock);
+-                if (opcode == OEM_OPCODE_READ_BUFFER)
+-                        battmgr->oem_read_buf_tried = true;
++                if (opcode == OEM_OPCODE_READ_BUFFER && !battmgr->oem_read_buf_supported)
++                        battmgr->oem_read_buf_fail_count++;
+                 return ret;
+         }
+ 
+-        left = wait_for_completion_timeout(&battmgr->oem_read_ack, msecs_to_jiffies(500));
++        left = wait_for_completion_timeout(&battmgr->oem_read_ack, msecs_to_jiffies(1000));
+         battmgr->active_read_opcode = 0;
+         mutex_unlock(&battmgr->oem_read_lock);
+ 
+-        if (opcode == OEM_OPCODE_READ_BUFFER)
+-                battmgr->oem_read_buf_tried = true;
+         if (!left) {
+-                dev_info(battmgr->dev, "read buffer opcode %#x timed out\n", opcode);
++                if (opcode == OEM_OPCODE_READ_BUFFER && !battmgr->oem_read_buf_supported) {
++                        battmgr->oem_read_buf_fail_count++;
++                        dev_info(battmgr->dev, "read buffer opcode %#x timed out (fail %u/%u)\n",
++                                 opcode, battmgr->oem_read_buf_fail_count,
++                                 OEM_READ_BUF_MAX_INIT_FAILS);
++                } else {
++                        dev_info(battmgr->dev, "read buffer opcode %#x timed out\n", opcode);
++                }
+                 return -ETIMEDOUT;
+         }
+ 
+-        if (opcode == OEM_OPCODE_READ_BUFFER)
++        if (opcode == OEM_OPCODE_READ_BUFFER) {
+                 battmgr->oem_read_buf_supported = true;
++                battmgr->oem_read_buf_fail_count = 0;
++        }
+         return 0;
+ }
+ 
+-- 
+2.43.0
+

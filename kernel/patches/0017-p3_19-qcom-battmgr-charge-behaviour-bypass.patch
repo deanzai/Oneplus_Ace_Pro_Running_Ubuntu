@@ -1,0 +1,183 @@
+From 4f0539e3ac67691f7012fc6455bcad32d12e1e3f Mon Sep 17 00:00:00 2001
+From: dean <dean@acepro.local>
+Date: Sun, 6 Dec 2026 20:26:17 +0900
+Subject: [PATCH 4/4] P3.19: add POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR for Oplus
+ bypass and force-discharge
+
+---
+ drivers/power/supply/qcom_battmgr.c | 102 +++++++++++++++++++++++++---
+ 1 file changed, 94 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
+index a8661221e..c0c631480 100644
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -518,6 +518,7 @@ struct qcom_battmgr {
+         u32 active_read_opcode;
+         struct completion oem_read_ack;
+         struct mutex oem_read_lock;
++        enum power_supply_charge_behaviour charge_behaviour;
+         struct mutex adap_cfg_lock;
+ 
+         /* Oplus ADSP fuel gauge init tracking */
+@@ -858,6 +859,11 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
+                 if ((battmgr->usb.online || battmgr->wireless.online) &&
+                     val->intval == POWER_SUPPLY_STATUS_DISCHARGING)
+ 			val->intval = POWER_SUPPLY_STATUS_CHARGING;
++		if (battmgr->charge_behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE)
++			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
++		else if (battmgr->charge_behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE &&
++			 (battmgr->usb.online || battmgr->wireless.online))
++			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+ 		break;
+ 	case POWER_SUPPLY_PROP_CHARGE_TYPE:
+ 		val->intval = battmgr->info.charge_type;
+@@ -961,6 +967,9 @@ static int qcom_battmgr_bat_get_property(struct power_supply *psy,
+ 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+ 		val->intval = battmgr->info.charge_ctrl_end;
+ 		break;
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		val->intval = battmgr->charge_behaviour;
++		break;
+ 	case POWER_SUPPLY_PROP_MANUFACTURE_YEAR:
+ 		val->intval = battmgr->info.year;
+ 		break;
+@@ -1090,6 +1099,7 @@ static int qcom_battmgr_bat_is_writeable(struct power_supply *psy,
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+ 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+ 		return 1;
+ 	default:
+ 		return 0;
+@@ -1098,6 +1108,61 @@ static int qcom_battmgr_bat_is_writeable(struct power_supply *psy,
+ 	return 0;
+ }
+ 
++static int qcom_battmgr_set_charge_behaviour(struct qcom_battmgr *battmgr,
++					     enum power_supply_charge_behaviour behaviour)
++{
++	int ret = 0;
++
++	switch (behaviour) {
++	case POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO:
++	case POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE:
++	case POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE:
++		break;
++	default:
++		return -EINVAL;
++	}
++
++	mutex_lock(&battmgr->lock);
++	switch (behaviour) {
++	case POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO:
++		ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_SET,
++						    USB_SUSPEND_PMIC, 0);
++		if (!ret)
++			ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_SET,
++							    BATT_OPLUS_CHG_EN, 1);
++		break;
++	case POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE:
++		ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_SET,
++						    USB_SUSPEND_PMIC, 0);
++		if (!ret)
++			ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_SET,
++							    BATT_OPLUS_CHG_EN, 0);
++		break;
++	case POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE:
++		ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_SET,
++						    BATT_OPLUS_CHG_EN, 0);
++		if (!ret)
++			ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_SET,
++							    USB_SUSPEND_PMIC, 1);
++		break;
++	default:
++		ret = -EINVAL;
++		break;
++	}
++	if (!ret)
++		battmgr->charge_behaviour = behaviour;
++	mutex_unlock(&battmgr->lock);
++
++	if (!ret) {
++		dev_info(battmgr->dev, "oplus: charge_behaviour set to %d\n", behaviour);
++		if (behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO && battmgr->usb.online)
++			schedule_work(&battmgr->enable_work);
++		power_supply_changed(battmgr->bat_psy);
++	}
++
++	return ret;
++}
++
+ static int qcom_battmgr_bat_set_property(struct power_supply *psy,
+ 					 enum power_supply_property psp,
+ 					 const union power_supply_propval *pval)
+@@ -1112,6 +1177,8 @@ static int qcom_battmgr_bat_set_property(struct power_supply *psy,
+ 		return qcom_battmgr_set_charge_start_threshold(battmgr, pval->intval);
+ 	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+ 		return qcom_battmgr_set_charge_end_threshold(battmgr, pval->intval);
++	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++		return qcom_battmgr_set_charge_behaviour(battmgr, pval->intval);
+ 	default:
+ 		return -EINVAL;
+ 	}
+@@ -1212,6 +1279,7 @@ static const enum power_supply_property sm8350_bat_props[] = {
+ 	POWER_SUPPLY_PROP_INTERNAL_RESISTANCE,
+ 	POWER_SUPPLY_PROP_STATE_OF_HEALTH,
+ 	POWER_SUPPLY_PROP_POWER_NOW,
++	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
+ };
+ 
+ static const struct power_supply_desc sm8350_bat_psy_desc = {
+@@ -1220,6 +1288,11 @@ static const struct power_supply_desc sm8350_bat_psy_desc = {
+ 	.properties = sm8350_bat_props,
+ 	.num_properties = ARRAY_SIZE(sm8350_bat_props),
+ 	.get_property = qcom_battmgr_bat_get_property,
++	.set_property = qcom_battmgr_bat_set_property,
++	.property_is_writeable = qcom_battmgr_bat_is_writeable,
++	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
++			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE) |
++			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE),
+ };
+ 
+ static const enum power_supply_property sm8550_bat_props[] = {
+@@ -2672,15 +2745,28 @@ static void qcom_battmgr_oplus_apply_adap_limits(struct qcom_battmgr *battmgr,
+ 			 icl_ua / 1000, aicl_point_mv);
+ 	}
+ 
+-	/* Enable charging */
++	/* Enable or inhibit charging according to charge_behaviour */
+ 	mutex_lock(&battmgr->lock);
+-	ret = qcom_battmgr_request_property(battmgr,
+-					    BATTMGR_BAT_PROPERTY_SET,
+-					    BATT_OPLUS_CHG_EN, 1);
+-	if (adap_type == POWER_SUPPLY_USB_TYPE_DCP && !fallback_non_vooc)
+-		qcom_battmgr_request_property(battmgr,
+-					      BATTMGR_USB_PROPERTY_SET,
+-					      USB_OPLUS_VOOCPHY_ENABLE, 1);
++	if (battmgr->charge_behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE) {
++		qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_SET,
++					    BATT_OPLUS_CHG_EN, 0);
++		qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_SET,
++					    USB_SUSPEND_PMIC, 1);
++		mutex_unlock(&battmgr->lock);
++		return;
++	} else if (battmgr->charge_behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE) {
++		ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_SET,
++						    BATT_OPLUS_CHG_EN, 0);
++		skip_fcc = true;
++	} else {
++		ret = qcom_battmgr_request_property(battmgr,
++						    BATTMGR_BAT_PROPERTY_SET,
++						    BATT_OPLUS_CHG_EN, 1);
++		if (adap_type == POWER_SUPPLY_USB_TYPE_DCP && !fallback_non_vooc)
++			qcom_battmgr_request_property(battmgr,
++						      BATTMGR_USB_PROPERTY_SET,
++						      USB_OPLUS_VOOCPHY_ENABLE, 1);
++	}
+ 	mutex_unlock(&battmgr->lock);
+ 	if (ret)
+ 		dev_warn(battmgr->dev, "failed to enable charging: %d\n", ret);
+-- 
+2.43.0
+

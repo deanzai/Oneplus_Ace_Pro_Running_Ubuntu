@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""CLI for OnePlus Ace Pro smart charge control & hardware bypass."""
+
+import json
+import os
+import re
+import subprocess
+import sys
+
+CONF_PATH = "/etc/acepro-charge-ctrl.conf"
+BAT_DIR = "/sys/class/power_supply/qcom-battmgr-bat"
+USB_DIR = "/sys/class/power_supply/qcom-battmgr-usb"
+SERVICE = "acepro-charge-ctrl.service"
+
+
+def read_sysfs(path):
+    with open(path, "r") as f:
+        return f.read().strip()
+
+
+def load_conf():
+    with open(CONF_PATH, "r") as f:
+        return json.load(f)
+
+
+def save_conf(cfg):
+    with open(CONF_PATH, "w") as f:
+        json.dump(cfg, f, indent=2)
+        f.write("\n")
+    subprocess.run(["systemctl", "reload-or-restart", SERVICE], check=False)
+
+
+def cmd_status():
+    cfg = load_conf()
+    svc = subprocess.run(
+        ["systemctl", "is-active", SERVICE],
+        capture_output=True, text=True, check=False
+    ).stdout.strip()
+    beh_raw = read_sysfs(os.path.join(BAT_DIR, "charge_behaviour"))
+    m = re.search(r"\[([^\]]+)\]", beh_raw)
+    beh = m.group(1) if m else beh_raw
+    status = read_sysfs(os.path.join(BAT_DIR, "status"))
+    cap = read_sysfs(os.path.join(BAT_DIR, "capacity"))
+    volt = int(read_sysfs(os.path.join(BAT_DIR, "voltage_now"))) / 1e6
+    bat_ma = int(read_sysfs(os.path.join(BAT_DIR, "current_now"))) / 1e3
+    usb_ma = int(read_sysfs(os.path.join(USB_DIR, "current_now"))) / 1e3
+    temp_c = int(read_sysfs(os.path.join(BAT_DIR, "temp"))) / 10.0
+
+    print(f"Service:          {svc}")
+    print(f"Charge Behaviour: {beh} ({beh_raw})")
+    print(f"Battery Status:   {status} | {cap}% | {volt:.3f} V | {bat_ma:+.0f} mA | {temp_c:.1f} C")
+    print(f"USB Input:        {usb_ma:.0f} mA")
+    print(f"Policy:           enabled={cfg.get('enabled')} mode={cfg.get('mode')} "
+          f"stop={cfg.get('stop_soc')}% resume={cfg.get('resume_soc')}% "
+          f"manual_bypass={cfg.get('manual_bypass')}")
+
+
+def usage():
+    print("Usage: acepro-chgctl <status | set <stop_soc> <resume_soc> | bypass on|off | mode bypass|discharge | enable | disable | auto>")
+    sys.exit(1)
+
+
+def main():
+    if len(sys.argv) < 2:
+        cmd_status()
+        return
+
+    sub = sys.argv[1]
+    if sub == "status":
+        cmd_status()
+    elif sub == "set" and len(sys.argv) == 4:
+        stop = int(sys.argv[2])
+        resume = int(sys.argv[3])
+        if not (20 <= resume < stop <= 100):
+            print("Error: require 20 <= resume_soc < stop_soc <= 100", file=sys.stderr)
+            sys.exit(1)
+        cfg = load_conf()
+        cfg["stop_soc"] = stop
+        cfg["resume_soc"] = resume
+        cfg["enabled"] = True
+        save_conf(cfg)
+        print(f"Updated thresholds: stop={stop}%, resume={resume}%")
+    elif sub == "bypass" and len(sys.argv) == 3 and sys.argv[2] in ("on", "off"):
+        cfg = load_conf()
+        cfg["manual_bypass"] = (sys.argv[2] == "on")
+        save_conf(cfg)
+        print(f"manual_bypass={cfg['manual_bypass']}")
+    elif sub == "mode" and len(sys.argv) == 3 and sys.argv[2] in ("bypass", "discharge"):
+        cfg = load_conf()
+        cfg["mode"] = sys.argv[2]
+        save_conf(cfg)
+        print(f"mode={cfg['mode']}")
+    elif sub == "enable":
+        cfg = load_conf()
+        cfg["enabled"] = True
+        save_conf(cfg)
+        print("enabled=True")
+    elif sub == "disable":
+        cfg = load_conf()
+        cfg["enabled"] = False
+        save_conf(cfg)
+        print("enabled=False")
+    elif sub == "auto":
+        cfg = load_conf()
+        cfg["enabled"] = False
+        cfg["manual_bypass"] = False
+        save_conf(cfg)
+        print("Restored auto charging (enabled=False, manual_bypass=False)")
+    else:
+        usage()
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,13 @@
+[Unit]
+Description=Ace Pro Smart Charge Control & Bypass Daemon
+After=systemd-modules-load.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/sbin/acepro-charge-ctrl.py
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
