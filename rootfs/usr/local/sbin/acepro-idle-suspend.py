@@ -1,23 +1,20 @@
 #!/usr/bin/env python3
-"""Ace Pro two-stage black-screen EAS scheduler & s2idle Connected Standby daemon.
+"""Ace Pro unified dual-mode (NAS / Battery) power, thermal, Wi-Fi & s2idle daemon.
 
-Stage 1 (both AC and Battery, whenever display is blanked / PowerSaveMode != 0):
-- iw dev wlp1s0 set power_save on
-- kernel.sched_util_clamp_min = 0, kernel.sched_util_clamp_max = 200
-- scaling_max_freq: policy0=1056000, policy4=633600, policy7=787200
-- schedutil/rate_limit_us: policy0=10000, policy4=20000, policy7=20000
-- vm.dirty_writeback_centisecs = 1500
-(Restored immediately when screen turns ON.)
-
-Stage 2 (Battery only: UPower OnBattery=True and usb/wls online==0):
-- Defers s2idle if wlp1s0 rx+tx rate > 4096 B/s.
-- Enters kernel s2idle directly via race-free /sys/power/wakeup_count + "freeze" > /sys/power/state
-  (avoiding NetworkManager PrepareForSleep deauth), after checking login1 ListInhibitors().
-- On wake from freeze, compares ath11k_wake / mhi / pmic_pwrkey IRQs:
-  - pmic_pwrkey delta == 0 (network/async wake): enforces PowerSaveMode=3 & Stage 1, 15s grace.
-  - pmic_pwrkey delta > 0 (power key wake): 45s cooldown.
+Modes (configured via /etc/acepro-power-mode.conf: MODE=auto|nas|battery):
+- nas (default when AC/USB/WLS online in auto):
+  - Never enters s2idle.
+  - Wi-Fi power_save=off; PCIe 0000:00:00.0 & 0000:01:00.0 power/control=on;
+    l1_aspm=0, l1_1_aspm=0, l1_1_pcipm=0.
+  - CPU managed solely by 70% sweet-spot + 3-tier thermal hysteresis regardless of screen state.
+- battery (default when unplugged in auto):
+  - Stage 1 (screen off): caps CPU to min(thermal_tier, 1056000/633600/787200), uclamp_max=200.
+  - Stage 2 (screen off > 180s & net <= 4096 B/s): enters kernel s2idle (freeze) + WoWLAN.
+  - Wi-Fi power_save=off; PCIe power/control=on; l1_aspm=1, l1_1_aspm=0, l1_1_pcipm=0
+    (prevents WCN6855 SDES Link Down).
 """
 
+import os
 import subprocess
 import time
 import gi
@@ -25,10 +22,14 @@ import gi
 gi.require_version("Gio", "2.0")
 from gi.repository import Gio, GLib
 
+CONF_PATH = "/etc/acepro-power-mode.conf"
+VALID_MODES = ("auto", "nas", "battery")
+
 IDLE_TIMEOUT_SEC = 180.0
 POST_WAKE_COOLDOWN_SEC = 45.0
 NET_WAKE_GRACE_SEC = 15.0
 POLL_INTERVAL_SEC = 1
+THERMAL_POLL_SEC = 5.0
 BOOT_GRACE_SEC = 30.0
 WAKE_UNCLAMP_SEC = 5.0
 IW_TIMEOUT_SEC = 2
@@ -43,6 +44,18 @@ TX_BYTES_PATH = "/sys/class/net/wlp1s0/statistics/tx_bytes"
 WLP1S0_ADDR_PATH = "/sys/class/net/wlp1s0/address"
 ROOT_PORT_WAKEUP_PATH = "/sys/bus/pci/devices/0000:00:00.0/power/wakeup"
 PCIE_WAKEUP_PATH = "/sys/bus/pci/devices/0000:01:00.0/power/wakeup"
+ROOT_PORT_PM_PATH = "/sys/bus/pci/devices/0000:00:00.0/power/control"
+PCIE_PM_PATH = "/sys/bus/pci/devices/0000:01:00.0/power/control"
+L1_ASPM_PATH = "/sys/bus/pci/devices/0000:01:00.0/link/l1_aspm"
+L1_1_ASPM_PATH = "/sys/bus/pci/devices/0000:01:00.0/link/l1_1_aspm"
+L1_1_PCIPM_PATH = "/sys/bus/pci/devices/0000:01:00.0/link/l1_1_pcipm"
+
+THERMAL_CAPS = {
+    0: (1440000, 1881600, 2246400),
+    1: (1056000, 1324800, 1536000),
+    2: (806400, 998400, 1036800),
+}
+BATTERY_STAGE1_CAPS = (1056000, 633600, 787200)
 
 
 def read_sysfs(path, default=""):
@@ -60,6 +73,29 @@ def write_sysfs(path, value):
         return True
     except (OSError, TypeError, ValueError):
         return False
+
+
+def find_thermal_zone(target):
+    base = "/sys/class/thermal"
+    try:
+        for entry in sorted(os.listdir(base)):
+            if not entry.startswith("thermal_zone"):
+                continue
+            if read_sysfs(os.path.join(base, entry, "type")) == target:
+                return os.path.join(base, entry, "temp")
+    except OSError:
+        pass
+    return ""
+
+
+def read_mode_config():
+    for line in read_sysfs(CONF_PATH).splitlines():
+        line = line.strip()
+        if line.startswith("MODE="):
+            val = line.split("=", 1)[1].strip().lower()
+            if val in VALID_MODES:
+                return val
+    return "auto"
 
 
 def is_screen_off():
@@ -195,48 +231,68 @@ def configure_wowlan_live():
     write_sysfs(PCIE_WAKEUP_PATH, "enabled")
 
 
-def apply_stage1_profile(screen_off):
-    if screen_off:
-        try:
-            subprocess.run(
-                ["iw", "dev", "wlp1s0", "set", "power_save", "on"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=IW_TIMEOUT_SEC,
-                check=False,
-            )
-        except (subprocess.TimeoutExpired, OSError):
-            pass
-        write_sysfs("/proc/sys/kernel/sched_util_clamp_min", "0")
-        write_sysfs("/proc/sys/kernel/sched_util_clamp_max", "200")
-        write_sysfs("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "1056000")
-        write_sysfs("/sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq", "633600")
-        write_sysfs("/sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq", "787200")
-        write_sysfs("/sys/devices/system/cpu/cpufreq/policy0/schedutil/rate_limit_us", "10000")
-        write_sysfs("/sys/devices/system/cpu/cpufreq/policy4/schedutil/rate_limit_us", "20000")
-        write_sysfs("/sys/devices/system/cpu/cpufreq/policy7/schedutil/rate_limit_us", "20000")
-        write_sysfs("/proc/sys/vm/dirty_writeback_centisecs", "1500")
-        print("[acepro-idle-suspend] Stage 1 APPLIED (screen off: power_save=on, uclamp_max=200)", flush=True)
+def ensure_cpu_online_and_governor():
+    write_sysfs("/sys/devices/system/cpu/cpu7/online", "1")
+    for p, min_f in ((0, 307200), (4, 633600), (7, 787200)):
+        base = f"/sys/devices/system/cpu/cpufreq/policy{p}"
+        write_sysfs(f"{base}/scaling_governor", "schedutil")
+        write_sysfs(f"{base}/scaling_min_freq", str(min_f))
+
+
+def apply_pcie_wifi_policy(effective_mode):
+    try:
+        subprocess.run(
+            ["iw", "dev", "wlp1s0", "set", "power_save", "off"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=IW_TIMEOUT_SEC,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+    write_sysfs(ROOT_PORT_PM_PATH, "on")
+    write_sysfs(PCIE_PM_PATH, "on")
+    write_sysfs(L1_1_ASPM_PATH, "0")
+    write_sysfs(L1_1_PCIPM_PATH, "0")
+    l1_val = "0" if effective_mode == "nas" else "1"
+    write_sysfs(L1_ASPM_PATH, l1_val)
+    print(
+        f"[acepro-idle-suspend] PCIe/Wi-Fi policy APPLIED "
+        f"(mode={effective_mode}, power_save=off, pm=on, l1_aspm={l1_val}, l1_1=0)",
+        flush=True,
+    )
+
+
+def apply_cpu_profile(effective_mode, screen_off, thermal_tier):
+    t0, t4, t7 = THERMAL_CAPS.get(thermal_tier, THERMAL_CAPS[0])
+    if effective_mode == "battery" and screen_off:
+        p0 = min(t0, BATTERY_STAGE1_CAPS[0])
+        p4 = min(t4, BATTERY_STAGE1_CAPS[1])
+        p7 = min(t7, BATTERY_STAGE1_CAPS[2])
+        uclamp_max = "200"
+        rl0, rl4, rl7 = "10000", "20000", "20000"
+        dirty = "1500"
     else:
-        write_sysfs("/proc/sys/kernel/sched_util_clamp_max", "1024")
-        write_sysfs("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "1804800")
-        write_sysfs("/sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq", "2745600")
-        write_sysfs("/sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq", "3187200")
-        write_sysfs("/sys/devices/system/cpu/cpufreq/policy0/schedutil/rate_limit_us", "1000")
-        write_sysfs("/sys/devices/system/cpu/cpufreq/policy4/schedutil/rate_limit_us", "1000")
-        write_sysfs("/sys/devices/system/cpu/cpufreq/policy7/schedutil/rate_limit_us", "1000")
-        write_sysfs("/proc/sys/vm/dirty_writeback_centisecs", "500")
-        try:
-            subprocess.run(
-                ["iw", "dev", "wlp1s0", "set", "power_save", "off"],
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=IW_TIMEOUT_SEC,
-                check=False,
-            )
-        except (subprocess.TimeoutExpired, OSError):
-            pass
-        print("[acepro-idle-suspend] Stage 1 RESTORED (screen on: power_save=off, uclamp_max=1024)", flush=True)
+        p0, p4, p7 = t0, t4, t7
+        uclamp_max = "1024"
+        rl0, rl4, rl7 = "1000", "1000", "1000"
+        dirty = "500"
+
+    write_sysfs("/proc/sys/kernel/sched_util_clamp_min", "0")
+    write_sysfs("/proc/sys/kernel/sched_util_clamp_max", uclamp_max)
+    write_sysfs("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", str(p0))
+    write_sysfs("/sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq", str(p4))
+    write_sysfs("/sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq", str(p7))
+    write_sysfs("/sys/devices/system/cpu/cpufreq/policy0/schedutil/rate_limit_us", rl0)
+    write_sysfs("/sys/devices/system/cpu/cpufreq/policy4/schedutil/rate_limit_us", rl4)
+    write_sysfs("/sys/devices/system/cpu/cpufreq/policy7/schedutil/rate_limit_us", rl7)
+    write_sysfs("/proc/sys/vm/dirty_writeback_centisecs", dirty)
+    print(
+        f"[acepro-idle-suspend] CPU profile APPLIED "
+        f"(mode={effective_mode}, screen_off={screen_off}, tier={thermal_tier}, "
+        f"caps={p0}/{p4}/{p7}, uclamp_max={uclamp_max})",
+        flush=True,
+    )
 
 
 def has_sleep_block_inhibitor(login1_proxy):
@@ -273,28 +329,101 @@ class IdleSuspendDaemon:
             "org.freedesktop.UPower",
             None,
         )
+        self.batt_temp_file = find_thermal_zone("qcom-battmgr-bat")
+        self.soc_temp_file = (
+            find_thermal_zone("cpuss0-thermal")
+            or find_thermal_zone("cpu7-top-thermal")
+        )
+        self.thermal_tier = 0
+        self.last_thermal_poll = 0.0
+
+        self.conf_mtime = 0.0
+        self.mode_cfg = read_mode_config()
+        try:
+            self.conf_mtime = os.path.getmtime(CONF_PATH)
+        except OSError:
+            pass
+
         self.idle_start = None
         self.cooldown_until = time.monotonic() + POST_WAKE_COOLDOWN_SEC
         self.wake_unclamp_until = 0.0
         self.prev_on_battery = not is_external_power_online(self.upower)
+        self.effective_mode = (
+            ("battery" if self.prev_on_battery else "nas")
+            if self.mode_cfg == "auto"
+            else self.mode_cfg
+        )
         self.suspend_in_progress = False
         self.last_net_bytes = read_net_bytes()
         self.last_net_time = time.monotonic()
         self.pre_sleep_wake_irq = 0
         self.pre_sleep_pwr_irq = 0
 
+        ensure_cpu_online_and_governor()
         self.login1.connect("g-signal", self.on_login1_signal)
         if read_uptime_sec() < BOOT_GRACE_SEC or not is_screen_off():
             self.prev_screen_off = False
-            apply_stage1_profile(False)
         else:
             self.prev_screen_off = True
-            apply_stage1_profile(True)
+
+        apply_pcie_wifi_policy(self.effective_mode)
+        apply_cpu_profile(self.effective_mode, self.prev_screen_off, self.thermal_tier)
         print(
-            f"[acepro-idle-suspend] Started (timeout={IDLE_TIMEOUT_SEC:.0f}s, "
-            f"cooldown={POST_WAKE_COOLDOWN_SEC:.0f}s, on_battery={self.prev_on_battery})",
+            f"[acepro-idle-suspend] Started (cfg={self.mode_cfg}, effective={self.effective_mode}, "
+            f"on_battery={self.prev_on_battery}, timeout={IDLE_TIMEOUT_SEC:.0f}s)",
             flush=True,
         )
+
+    def refresh_mode_config(self):
+        try:
+            mt = os.path.getmtime(CONF_PATH)
+        except OSError:
+            mt = 0.0
+        if mt != self.conf_mtime:
+            self.conf_mtime = mt
+            new_cfg = read_mode_config()
+            if new_cfg != self.mode_cfg:
+                print(
+                    f"[acepro-idle-suspend] Config mode changed: {self.mode_cfg} -> {new_cfg}",
+                    flush=True,
+                )
+                self.mode_cfg = new_cfg
+
+    def update_thermal_tier(self, now):
+        if now - self.last_thermal_poll < THERMAL_POLL_SEC:
+            return False
+        self.last_thermal_poll = now
+        try:
+            batt = int(read_sysfs(self.batt_temp_file, "0") or 0) if self.batt_temp_file else 0
+        except ValueError:
+            batt = 0
+        try:
+            soc = int(read_sysfs(self.soc_temp_file, "0") or 0) if self.soc_temp_file else 0
+        except ValueError:
+            soc = 0
+
+        new_tier = self.thermal_tier
+        if self.thermal_tier == 0:
+            if batt >= 40000 or soc >= 72000:
+                new_tier = 1
+        elif self.thermal_tier == 1:
+            if batt >= 43000 or soc >= 82000:
+                new_tier = 2
+            elif batt <= 37000 and soc <= 62000:
+                new_tier = 0
+        elif self.thermal_tier == 2:
+            if batt <= 40000 and soc <= 72000:
+                new_tier = 1
+
+        if new_tier != self.thermal_tier:
+            print(
+                f"[acepro-idle-suspend] Thermal tier {self.thermal_tier} -> {new_tier} "
+                f"(batt={batt/1000.0:.1f}C, soc={soc/1000.0:.1f}C)",
+                flush=True,
+            )
+            self.thermal_tier = new_tier
+            return True
+        return False
 
     def on_login1_signal(self, proxy, sender, signal_name, params):
         if signal_name != "PrepareForSleep":
@@ -363,6 +492,8 @@ class IdleSuspendDaemon:
         pwr_delta = post_pwr - pre_pwr
         user_wake_delta = pwr_delta + (post_resin - pre_resin) + (post_gpiokeys - pre_gpiokeys)
 
+        apply_pcie_wifi_policy(self.effective_mode)
+
         if not ok:
             print("[acepro-idle-suspend] freeze write aborted/failed; cooling down", flush=True)
             self.cooldown_until = now + NET_WAKE_GRACE_SEC
@@ -371,7 +502,7 @@ class IdleSuspendDaemon:
         if user_wake_delta == 0 and is_screen_off():
             set_phoc_power_save_mode(3)
             self.prev_screen_off = True
-            apply_stage1_profile(True)
+            apply_cpu_profile(self.effective_mode, True, self.thermal_tier)
             self.cooldown_until = now + NET_WAKE_GRACE_SEC
             print(
                 f"[acepro-idle-suspend] Silent wake from freeze "
@@ -380,8 +511,8 @@ class IdleSuspendDaemon:
                 flush=True,
             )
         else:
-            apply_stage1_profile(False)
             self.prev_screen_off = False
+            apply_cpu_profile(self.effective_mode, False, self.thermal_tier)
             self.wake_unclamp_until = now + WAKE_UNCLAMP_SEC
             self.cooldown_until = now + POST_WAKE_COOLDOWN_SEC
             print(
@@ -396,30 +527,40 @@ class IdleSuspendDaemon:
         if self.suspend_in_progress:
             return True
 
+        self.refresh_mode_config()
+        thermal_changed = self.update_thermal_tier(now)
+
         cur_bytes = read_net_bytes()
         dt = max(now - self.last_net_time, 0.1)
         net_rate = max(0.0, (cur_bytes - self.last_net_bytes) / dt)
         self.last_net_bytes = cur_bytes
         self.last_net_time = now
 
-        if read_uptime_sec() < BOOT_GRACE_SEC:
-            if self.prev_screen_off:
-                apply_stage1_profile(False)
-                self.prev_screen_off = False
-            self.idle_start = None
-            return True
-
-        effective_screen_off = False if now < self.wake_unclamp_until else is_screen_off()
         on_battery = not is_external_power_online(self.upower)
-
         if on_battery != self.prev_on_battery:
             print(f"[acepro-idle-suspend] Power state changed: on_battery={on_battery}", flush=True)
             self.prev_on_battery = on_battery
             self.idle_start = None
 
-        if effective_screen_off != self.prev_screen_off:
+        new_effective = (
+            ("battery" if on_battery else "nas")
+            if self.mode_cfg == "auto"
+            else self.mode_cfg
+        )
+        mode_changed = new_effective != self.effective_mode
+        if mode_changed:
+            print(
+                f"[acepro-idle-suspend] Effective mode: {self.effective_mode} -> {new_effective}",
+                flush=True,
+            )
+            self.effective_mode = new_effective
+            self.idle_start = None
+            apply_pcie_wifi_policy(self.effective_mode)
+
+        effective_screen_off = False if now < self.wake_unclamp_until else is_screen_off()
+        screen_changed = effective_screen_off != self.prev_screen_off
+        if screen_changed:
             self.prev_screen_off = effective_screen_off
-            apply_stage1_profile(effective_screen_off)
             if not effective_screen_off:
                 self.idle_start = None
                 self.cooldown_until = max(self.cooldown_until, now + POST_WAKE_COOLDOWN_SEC)
@@ -431,7 +572,14 @@ class IdleSuspendDaemon:
             else:
                 print("[acepro-idle-suspend] Screen turned OFF", flush=True)
 
-        if not on_battery or not effective_screen_off:
+        if mode_changed or screen_changed or thermal_changed:
+            apply_cpu_profile(self.effective_mode, self.prev_screen_off, self.thermal_tier)
+
+        if read_uptime_sec() < BOOT_GRACE_SEC:
+            self.idle_start = None
+            return True
+
+        if self.effective_mode != "battery" or not self.prev_screen_off:
             self.idle_start = None
             return True
 
@@ -452,14 +600,12 @@ class IdleSuspendDaemon:
         if self.idle_start is None:
             self.idle_start = now
             print(
-                f"[acepro-idle-suspend] Stage 2 idle timer started on battery "
-                f"(will enter s2idle in {IDLE_TIMEOUT_SEC:.0f}s)",
+                f"[acepro-idle-suspend] Battery idle timer started ({IDLE_TIMEOUT_SEC:.0f}s)",
                 flush=True,
             )
             return True
 
-        elapsed = now - self.idle_start
-        if elapsed >= IDLE_TIMEOUT_SEC:
+        if now - self.idle_start >= IDLE_TIMEOUT_SEC:
             self.enter_connected_s2idle()
 
         return True
@@ -468,7 +614,8 @@ class IdleSuspendDaemon:
 def main():
     daemon = IdleSuspendDaemon()
     GLib.timeout_add_seconds(POLL_INTERVAL_SEC, daemon.tick)
-    GLib.MainLoop().run()
+    loop = GLib.MainLoop()
+    loop.run()
 
 
 if __name__ == "__main__":

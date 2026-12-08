@@ -6,6 +6,7 @@
 
 ## 修改日志 (Changelog)
 
+- **P3.20**：移植 `SM8450/SM8475` Iris2 硬件视频编码器（`/dev/video1`，H.264/HEVC）与 `secure-nonpixel`（`0x2184`）Secure ARP 缓冲区及 MXC 电源轨适配，打通 Jellyfin（`jellyfin-ffmpeg 8.1.3`）全链路硬件解码+编码转码（1080p H.264 9.06x / 274 fps，720p30 HEVC 12x）；上线双模式电源/温控/Wi-Fi 管理器（`acepro-powerctl`、`acepro-idle-suspend.py`、`/etc/acepro-power-mode.conf`，支持 `auto` 插电 NAS 性能常驻与 `battery` 电池省电休眠自动切换）。
 - **P3.19**：修复 Wi-Fi 驱动（`ath11k`）崩溃恢复内核 Panic 与 `qrtr-mhi` 关 Wi-Fi 休眠唤醒超时（`-110`），开启 `ATH11K_DEBUGFS` 与动态国家码切换并解锁 6 GHz（Wi-Fi 6E）60 个信道；修复 `qcom_battmgr` 开机偶发超时导致电量停刷的历史缺陷，新增标准 `charge_behaviour` 真旁路供电 / 断充内核接口，并配套上线用户态智能停充守护进程（`acepro-charge-ctrl` + `acepro-chgctl`，默认 80%/75% 旁路停充与温控保护）。
 - **P3.18**：修复电池供电下熄屏定格与解锁后触控无响应问题。合成器切换至 Legacy DRM 以消除息屏与刷新率切换报错，显示与触控驱动补充并发锁及熄屏状态门控，同时解决桌面电源管理与自动休眠脚本的竞态并启用日志持久化。
 - **P3.17**：启用 VPU2.0 硬件视频解码（暂时屏蔽触发安全异常的硬件编码路径），开放 Adreno 730 完整性能档位，并固化 Type-C USB 2.0 主从模式及常用 USB 外设驱动支持。

@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""Control and inspect Ace Pro dual-mode power/thermal/Wi-Fi profile."""
+
+import os
+import subprocess
+import sys
+import time
+
+CONF_PATH = "/etc/acepro-power-mode.conf"
+SERVICE = "acepro-idle-suspend.service"
+VALID_MODES = ("auto", "nas", "battery")
+
+
+def read_file(path, default=""):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except OSError:
+        return default
+
+
+def read_mode():
+    for line in read_file(CONF_PATH).splitlines():
+        line = line.strip()
+        if line.startswith("MODE="):
+            val = line.split("=", 1)[1].strip().lower()
+            if val in VALID_MODES:
+                return val
+    return "auto"
+
+
+def find_zone(target):
+    base = "/sys/class/thermal"
+    try:
+        for entry in sorted(os.listdir(base)):
+            if not entry.startswith("thermal_zone"):
+                continue
+            t = read_file(os.path.join(base, entry, "type"))
+            if t == target:
+                return os.path.join(base, entry, "temp")
+    except OSError:
+        pass
+    return ""
+
+
+def get_wifi_power_save():
+    try:
+        out = subprocess.check_output(
+            ["iw", "dev", "wlp1s0", "get", "power_save"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=2,
+        )
+        return out.strip()
+    except Exception:
+        return "unknown"
+
+
+def show_status():
+    mode_cfg = read_mode()
+    usb_on = read_file("/sys/class/power_supply/qcom-battmgr-usb/online", "0") != "0"
+    wls_on = read_file("/sys/class/power_supply/qcom-battmgr-wls/online", "0") != "0"
+    ac_online = usb_on or wls_on
+    effective = ("nas" if ac_online else "battery") if mode_cfg == "auto" else mode_cfg
+
+    dpms = read_file("/sys/class/drm/card1-DSI-1/dpms", "unknown")
+    batt_file = find_zone("qcom-battmgr-bat")
+    soc_file = find_zone("cpuss0-thermal") or find_zone("cpu7-top-thermal")
+    batt_c = int(read_file(batt_file, "0") or 0) / 1000.0 if batt_file else 0.0
+    soc_c = int(read_file(soc_file, "0") or 0) / 1000.0 if soc_file else 0.0
+
+    p0 = read_file("/sys/devices/system/cpu/cpufreq/policy0/scaling_max_freq", "?")
+    p4 = read_file("/sys/devices/system/cpu/cpufreq/policy4/scaling_max_freq", "?")
+    p7 = read_file("/sys/devices/system/cpu/cpufreq/policy7/scaling_max_freq", "?")
+    cpu7_on = read_file("/sys/devices/system/cpu/cpu7/online", "?")
+
+    rp_pm = read_file("/sys/bus/pci/devices/0000:00:00.0/power/control", "?")
+    wf_pm = read_file("/sys/bus/pci/devices/0000:01:00.0/power/control", "?")
+    l1 = read_file("/sys/bus/pci/devices/0000:01:00.0/link/l1_aspm", "?")
+    l1_1 = read_file("/sys/bus/pci/devices/0000:01:00.0/link/l1_1_aspm", "?")
+    l1_1_pm = read_file("/sys/bus/pci/devices/0000:01:00.0/link/l1_1_pcipm", "?")
+
+    svc = subprocess.run(
+        ["systemctl", "is-active", SERVICE],
+        text=True,
+        capture_output=True,
+        check=False,
+    ).stdout.strip() or "unknown"
+
+    print(f"service={svc} configured={mode_cfg} ac_online={ac_online} effective={effective} dpms={dpms}")
+    print(f"thermal: batt={batt_c:.1f}C soc={soc_c:.1f}C")
+    print(f"cpu: cpu7_online={cpu7_on} p0={p0} p4={p4} p7={p7}")
+    print(f"wifi: {get_wifi_power_save()} | pcie: 0000:00:00.0={rp_pm} 0000:01:00.0={wf_pm} l1_aspm={l1} l1_1_aspm={l1_1} l1_1_pcipm={l1_1_pm}")
+
+
+def main():
+    arg = sys.argv[1].lower() if len(sys.argv) > 1 else "status"
+    if arg in ("-h", "--help", "help"):
+        print("Usage: acepro-powerctl [status|auto|nas|battery]")
+        return 0
+    if arg == "status":
+        show_status()
+        return 0
+    if arg in VALID_MODES:
+        with open(CONF_PATH, "w", encoding="utf-8") as f:
+            f.write(f"MODE={arg}\n")
+        time.sleep(1.5)
+        show_status()
+        return 0
+    print(f"Unknown argument: {arg}", file=sys.stderr)
+    print("Usage: acepro-powerctl [status|auto|nas|battery]", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
