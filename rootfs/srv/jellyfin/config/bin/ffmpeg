@@ -1,0 +1,88 @@
+#!/bin/sh
+has_v4l2=0
+has_in_vcodec=0
+seen_i=0
+infile=""
+prev=""
+
+for arg in "$@"; do
+  case "$arg" in
+    h264_v4l2m2m|hevc_v4l2m2m) has_v4l2=1 ;;
+  esac
+  if [ "$seen_i" -eq 0 ]; then
+    case "$prev" in
+      -i)
+        infile="${arg#file:}"
+        seen_i=1
+        ;;
+      -c:v|-codec:v|-vcodec)
+        has_in_vcodec=1
+        ;;
+    esac
+    if [ "$arg" = "-i" ]; then
+      prev="-i"
+      continue
+    fi
+  fi
+  prev="$arg"
+done
+
+hw_dec=""
+if [ "$has_v4l2" -eq 1 ] && [ "$has_in_vcodec" -eq 0 ] && [ -n "$infile" ] && [ -f "$infile" ]; then
+  info=$(/usr/lib/jellyfin-ffmpeg/ffprobe -v error -select_streams v:0 -show_entries stream=codec_name,pix_fmt -of csv=p=0 "$infile" 2>/dev/null | head -n 1)
+  case "$info" in
+    h264,yuv420p|h264,yuvj420p) hw_dec="h264_v4l2m2m" ;;
+  esac
+fi
+
+if [ "$has_v4l2" -eq 1 ]; then
+  n=$#
+  i=1
+  prev=""
+  injected=0
+  skip_next=0
+  while [ "$i" -le "$n" ]; do
+    arg=$1
+    shift
+    if [ "$skip_next" -eq 1 ]; then
+      skip_next=0
+      prev=""
+      i=$((i + 1))
+      continue
+    fi
+    case "$arg" in
+      -force_key_frames|-force_key_frames:*)
+        skip_next=1
+        prev=""
+        i=$((i + 1))
+        continue
+        ;;
+    esac
+    if [ "$injected" -eq 0 ] && [ -n "$hw_dec" ] && [ "$arg" = "-i" ]; then
+      set -- "$@" "-c:v" "$hw_dec" "-i"
+      injected=1
+      prev="$arg"
+      i=$((i + 1))
+      continue
+    fi
+    case "$prev" in
+      -vf|-filter_complex)
+        case "$arg" in
+          *format=yuv420p*)
+            arg=$(printf "%s" "$arg" | sed "s/format=yuv420p/format=nv12/g")
+            ;;
+        esac
+        ;;
+      -pix_fmt)
+        if [ "$arg" = "yuv420p" ]; then
+          arg="nv12"
+        fi
+        ;;
+    esac
+    set -- "$@" "$arg"
+    prev="$arg"
+    i=$((i + 1))
+  done
+fi
+
+exec /usr/lib/jellyfin-ffmpeg/ffmpeg "$@"
