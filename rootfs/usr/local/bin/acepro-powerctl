@@ -87,10 +87,11 @@ def show_status():
         check=False,
     ).stdout.strip() or "unknown"
 
+    wifi_state = read_file("/sys/class/net/wlp1s0/operstate", "unknown")
     print(f"service={svc} configured={mode_cfg} ac_online={ac_online} effective={effective} dpms={dpms}")
     print(f"thermal: batt={batt_c:.1f}C soc={soc_c:.1f}C")
     print(f"cpu: cpu7_online={cpu7_on} p0={p0} p4={p4} p7={p7}")
-    print(f"wifi: {get_wifi_power_save()} | pcie: 0000:00:00.0={rp_pm} 0000:01:00.0={wf_pm} l1_aspm={l1} l1_1_aspm={l1_1} l1_1_pcipm={l1_1_pm}")
+    print(f"wifi: state={wifi_state} {get_wifi_power_save()} | pcie: 0000:00:00.0={rp_pm} 0000:01:00.0={wf_pm} l1_aspm={l1} l1_1_aspm={l1_1} l1_1_pcipm={l1_1_pm}")
 
 
 def main():

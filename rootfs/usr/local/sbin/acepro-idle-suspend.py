@@ -2,16 +2,19 @@
 """Ace Pro unified dual-mode (NAS / Battery) power, thermal, Wi-Fi & s2idle daemon.
 
 Modes (configured via /etc/acepro-power-mode.conf: MODE=auto|nas|battery):
+- PCIe baseline (both nas and battery):
+  - 0000:00:00.0 & 0000:01:00.0 power/control=on;
+    l1_aspm=1, l1_1_aspm=0, l1_1_pcipm=0 (prevents WCN6855 SDES Link Down).
+- Wi-Fi 802.11 power_save:
+  - nas + screen ON: power_save=off (zero-jitter interactive).
+  - nas + screen OFF & battery (screen ON/OFF): traffic-driven hysteresis
+    (> 64 KB/s for 2s -> power_save=off; < 8 KB/s for 30s -> power_save=on).
 - nas (default when AC/USB/WLS online in auto):
   - Never enters s2idle.
-  - Wi-Fi power_save=off; PCIe 0000:00:00.0 & 0000:01:00.0 power/control=on;
-    l1_aspm=0, l1_1_aspm=0, l1_1_pcipm=0.
   - CPU managed solely by 70% sweet-spot + 3-tier thermal hysteresis regardless of screen state.
 - battery (default when unplugged in auto):
   - Stage 1 (screen off): caps CPU to min(thermal_tier, 1056000/633600/787200), uclamp_max=200.
   - Stage 2 (screen off > 180s & net <= 4096 B/s): enters kernel s2idle (freeze) + WoWLAN.
-  - Wi-Fi power_save=off; PCIe power/control=on; l1_aspm=1, l1_1_aspm=0, l1_1_pcipm=0
-    (prevents WCN6855 SDES Link Down).
 """
 
 import os
@@ -34,6 +37,10 @@ BOOT_GRACE_SEC = 30.0
 WAKE_UNCLAMP_SEC = 5.0
 IW_TIMEOUT_SEC = 2
 NET_BUSY_BYTES_PER_SEC = 4096.0
+WIFI_BOOST_BYTES_PER_SEC = 65536.0
+WIFI_IDLE_BYTES_PER_SEC = 8192.0
+WIFI_BOOST_HOLD_SEC = 2.0
+WIFI_IDLE_HOLD_SEC = 30.0
 
 DPMS_PATH = "/sys/class/drm/card1-DSI-1/dpms"
 BL_POWER_PATH = "/sys/class/backlight/ae94000.dsi.0/bl_power"
@@ -42,6 +49,7 @@ WLS_ONLINE_PATH = "/sys/class/power_supply/qcom-battmgr-wls/online"
 RX_BYTES_PATH = "/sys/class/net/wlp1s0/statistics/rx_bytes"
 TX_BYTES_PATH = "/sys/class/net/wlp1s0/statistics/tx_bytes"
 WLP1S0_ADDR_PATH = "/sys/class/net/wlp1s0/address"
+WLP1S0_OPERSTATE_PATH = "/sys/class/net/wlp1s0/operstate"
 ROOT_PORT_WAKEUP_PATH = "/sys/bus/pci/devices/0000:00:00.0/power/wakeup"
 PCIE_WAKEUP_PATH = "/sys/bus/pci/devices/0000:01:00.0/power/wakeup"
 ROOT_PORT_PM_PATH = "/sys/bus/pci/devices/0000:00:00.0/power/control"
@@ -239,28 +247,41 @@ def ensure_cpu_online_and_governor():
         write_sysfs(f"{base}/scaling_min_freq", str(min_f))
 
 
-def apply_pcie_wifi_policy(effective_mode):
+def apply_pcie_baseline_policy():
+    write_sysfs(ROOT_PORT_PM_PATH, "on")
+    write_sysfs(PCIE_PM_PATH, "on")
+    write_sysfs(L1_1_ASPM_PATH, "0")
+    write_sysfs(L1_1_PCIPM_PATH, "0")
+    write_sysfs(L1_ASPM_PATH, "1")
+    print(
+        "[acepro-idle-suspend] PCIe baseline policy APPLIED "
+        "(pm=on, l1_aspm=1, l1_1=0)",
+        flush=True,
+    )
+
+
+def apply_wifi_power_save(enable_powersave, reason=""):
+    if read_sysfs(WLP1S0_OPERSTATE_PATH) != "up":
+        return False
+    mode_str = "on" if enable_powersave else "off"
     try:
-        subprocess.run(
-            ["iw", "dev", "wlp1s0", "set", "power_save", "off"],
+        res = subprocess.run(
+            ["iw", "dev", "wlp1s0", "set", "power_save", mode_str],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             timeout=IW_TIMEOUT_SEC,
             check=False,
         )
+        if res.returncode == 0:
+            print(
+                f"[acepro-idle-suspend] Wi-Fi power_save APPLIED "
+                f"(power_save={mode_str}, reason={reason})",
+                flush=True,
+            )
+            return True
     except (subprocess.TimeoutExpired, OSError):
         pass
-    write_sysfs(ROOT_PORT_PM_PATH, "on")
-    write_sysfs(PCIE_PM_PATH, "on")
-    write_sysfs(L1_1_ASPM_PATH, "0")
-    write_sysfs(L1_1_PCIPM_PATH, "0")
-    l1_val = "0" if effective_mode == "nas" else "1"
-    write_sysfs(L1_ASPM_PATH, l1_val)
-    print(
-        f"[acepro-idle-suspend] PCIe/Wi-Fi policy APPLIED "
-        f"(mode={effective_mode}, power_save=off, pm=on, l1_aspm={l1_val}, l1_1=0)",
-        flush=True,
-    )
+    return False
 
 
 def apply_cpu_profile(effective_mode, screen_off, thermal_tier):
@@ -366,7 +387,14 @@ class IdleSuspendDaemon:
         else:
             self.prev_screen_off = True
 
-        apply_pcie_wifi_policy(self.effective_mode)
+        apply_pcie_baseline_policy()
+        self.wifi_powersave = not (self.effective_mode == "nas" and not self.prev_screen_off)
+        self.wifi_applied_state = None
+        self.prev_wifi_up = (read_sysfs(WLP1S0_OPERSTATE_PATH) == "up")
+        self.wifi_high_since = None
+        self.wifi_low_since = None
+        if self.prev_wifi_up and apply_wifi_power_save(self.wifi_powersave, reason="startup"):
+            self.wifi_applied_state = self.wifi_powersave
         apply_cpu_profile(self.effective_mode, self.prev_screen_off, self.thermal_tier)
         print(
             f"[acepro-idle-suspend] Started (cfg={self.mode_cfg}, effective={self.effective_mode}, "
@@ -492,7 +520,10 @@ class IdleSuspendDaemon:
         pwr_delta = post_pwr - pre_pwr
         user_wake_delta = pwr_delta + (post_resin - pre_resin) + (post_gpiokeys - pre_gpiokeys)
 
-        apply_pcie_wifi_policy(self.effective_mode)
+        apply_pcie_baseline_policy()
+        self.wifi_applied_state = None
+        self.wifi_high_since = None
+        self.wifi_low_since = None
 
         if not ok:
             print("[acepro-idle-suspend] freeze write aborted/failed; cooling down", flush=True)
@@ -502,6 +533,9 @@ class IdleSuspendDaemon:
         if user_wake_delta == 0 and is_screen_off():
             set_phoc_power_save_mode(3)
             self.prev_screen_off = True
+            self.wifi_powersave = True
+            if apply_wifi_power_save(True, reason="s2idle-silent-wake"):
+                self.wifi_applied_state = True
             apply_cpu_profile(self.effective_mode, True, self.thermal_tier)
             self.cooldown_until = now + NET_WAKE_GRACE_SEC
             print(
@@ -512,6 +546,9 @@ class IdleSuspendDaemon:
             )
         else:
             self.prev_screen_off = False
+            self.wifi_powersave = (self.effective_mode != "nas")
+            if apply_wifi_power_save(self.wifi_powersave, reason="s2idle-user-wake"):
+                self.wifi_applied_state = self.wifi_powersave
             apply_cpu_profile(self.effective_mode, False, self.thermal_tier)
             self.wake_unclamp_until = now + WAKE_UNCLAMP_SEC
             self.cooldown_until = now + POST_WAKE_COOLDOWN_SEC
@@ -521,6 +558,61 @@ class IdleSuspendDaemon:
                 f"unclamped Stage 1 ({WAKE_UNCLAMP_SEC:.0f}s), cooldown={POST_WAKE_COOLDOWN_SEC:.0f}s",
                 flush=True,
             )
+
+    def update_wifi_power_save(self, now, net_rate):
+        wifi_up = (read_sysfs(WLP1S0_OPERSTATE_PATH) == "up")
+        if not wifi_up:
+            if self.prev_wifi_up:
+                print("[acepro-idle-suspend] Wi-Fi link down; pausing power_save sync", flush=True)
+            self.prev_wifi_up = False
+            self.wifi_applied_state = None
+            self.wifi_high_since = None
+            self.wifi_low_since = None
+            return
+
+        if not self.prev_wifi_up:
+            self.prev_wifi_up = True
+            self.wifi_applied_state = None
+
+        reason = ""
+        if self.effective_mode == "nas" and not self.prev_screen_off:
+            target_ps = False
+            self.wifi_high_since = None
+            self.wifi_low_since = None
+            reason = "nas-screen-on"
+        elif self.wifi_powersave:
+            if net_rate > WIFI_BOOST_BYTES_PER_SEC:
+                if self.wifi_high_since is None:
+                    self.wifi_high_since = now
+                if now - self.wifi_high_since >= WIFI_BOOST_HOLD_SEC:
+                    target_ps = False
+                    self.wifi_high_since = None
+                    self.wifi_low_since = None
+                    reason = f"traffic-boost({net_rate:.0f}B/s)"
+                else:
+                    target_ps = True
+            else:
+                self.wifi_high_since = None
+                target_ps = True
+        else:
+            if net_rate < WIFI_IDLE_BYTES_PER_SEC:
+                if self.wifi_low_since is None:
+                    self.wifi_low_since = now
+                if now - self.wifi_low_since >= WIFI_IDLE_HOLD_SEC:
+                    target_ps = True
+                    self.wifi_low_since = None
+                    self.wifi_high_since = None
+                    reason = f"traffic-idle({net_rate:.0f}B/s)"
+                else:
+                    target_ps = False
+            else:
+                self.wifi_low_since = None
+                target_ps = False
+
+        self.wifi_powersave = target_ps
+        if self.wifi_applied_state != self.wifi_powersave:
+            if apply_wifi_power_save(self.wifi_powersave, reason=reason or "sync"):
+                self.wifi_applied_state = self.wifi_powersave
 
     def tick(self):
         now = time.monotonic()
@@ -555,7 +647,7 @@ class IdleSuspendDaemon:
             )
             self.effective_mode = new_effective
             self.idle_start = None
-            apply_pcie_wifi_policy(self.effective_mode)
+            apply_pcie_baseline_policy()
 
         effective_screen_off = False if now < self.wake_unclamp_until else is_screen_off()
         screen_changed = effective_screen_off != self.prev_screen_off
@@ -574,6 +666,8 @@ class IdleSuspendDaemon:
 
         if mode_changed or screen_changed or thermal_changed:
             apply_cpu_profile(self.effective_mode, self.prev_screen_off, self.thermal_tier)
+
+        self.update_wifi_power_save(now, net_rate)
 
         if read_uptime_sec() < BOOT_GRACE_SEC:
             self.idle_start = None
