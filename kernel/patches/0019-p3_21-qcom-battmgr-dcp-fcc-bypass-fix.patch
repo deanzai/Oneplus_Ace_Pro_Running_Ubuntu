@@ -1,0 +1,293 @@
+From e7c4945c11d58408d20e640f432751d6fe6de598 Mon Sep 17 00:00:00 2001
+From: dean <dean@acepro.local>
+Date: Fri, 18 Dec 2026 00:22:00 +0900
+Subject: [PATCH] P3.21: fix qcom_battmgr DCP 0mA stall (baseline FCC + VoocPHY
+ timeout fallback) and bypass edge cases
+
+---
+ drivers/power/supply/qcom_battmgr.c | 165 ++++++++++++++++++++++------
+ 1 file changed, 129 insertions(+), 36 deletions(-)
+
+diff --git a/drivers/power/supply/qcom_battmgr.c b/drivers/power/supply/qcom_battmgr.c
+index c0c631480..1011eee9a 100644
+--- a/drivers/power/supply/qcom_battmgr.c
++++ b/drivers/power/supply/qcom_battmgr.c
+@@ -539,6 +539,8 @@ struct qcom_battmgr {
+         unsigned int usb_offline_count; /* consecutive USB_ONLINE=0 readings */
+         unsigned int vooc_commu_failures;
+         bool vooc_fallback_active;
++        bool vooc_ongoing;
++        unsigned int dcp_no_vooc_cycles;
+ 
+         /* ADSP told AP to suspend charging (notification 0x61) */
+         bool adsp_suspended_chg;
+@@ -1132,6 +1134,9 @@ static int qcom_battmgr_set_charge_behaviour(struct qcom_battmgr *battmgr,
+ 							    BATT_OPLUS_CHG_EN, 1);
+ 		break;
+ 	case POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE:
++		qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_SET,
++					      USB_OPLUS_VOOCPHY_ENABLE, 0);
++		battmgr->vooc_ongoing = false;
+ 		ret = qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_SET,
+ 						    USB_SUSPEND_PMIC, 0);
+ 		if (!ret)
+@@ -1139,6 +1144,9 @@ static int qcom_battmgr_set_charge_behaviour(struct qcom_battmgr *battmgr,
+ 							    BATT_OPLUS_CHG_EN, 0);
+ 		break;
+ 	case POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE:
++		qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_SET,
++					      USB_OPLUS_VOOCPHY_ENABLE, 0);
++		battmgr->vooc_ongoing = false;
+ 		ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_SET,
+ 						    BATT_OPLUS_CHG_EN, 0);
+ 		if (!ret)
+@@ -1155,8 +1163,12 @@ static int qcom_battmgr_set_charge_behaviour(struct qcom_battmgr *battmgr,
+ 
+ 	if (!ret) {
+ 		dev_info(battmgr->dev, "oplus: charge_behaviour set to %d\n", behaviour);
+-		if (behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO && battmgr->usb.online)
+-			schedule_work(&battmgr->enable_work);
++		if (behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO && battmgr->usb.online) {
++			battmgr->vooc_limits_set = false;
++			battmgr->last_configured_adap_type = -1;
++			mod_delayed_work(system_wq, &battmgr->voocphy_recheck_work,
++					 msecs_to_jiffies(200));
++		}
+ 		power_supply_changed(battmgr->bat_psy);
+ 	}
+ 
+@@ -2428,25 +2440,37 @@ static void qcom_battmgr_voocphy_status_worker(struct work_struct *work)
+          */
+         if (vooc_state == ADSP_VPHY_FAST_NOTIFY_ONGOING) {
+                 battmgr->vooc_commu_failures = 0;
+-        } else if (vooc_state == ADSP_VPHY_FAST_NOTIFY_ERR_COMMU ||
+-                   vooc_state == ADSP_VPHY_FAST_NOTIFY_COMMU_TIME_OUT ||
+-                   vooc_state == ADSP_VPHY_FAST_NOTIFY_COMMU_CLK_ERR) {
+-                battmgr->vooc_commu_failures++;
+-                if (battmgr->vooc_commu_failures < 2) {
+-                        dev_warn(battmgr->dev,
+-                                 "vooc: communication error (%s), will re-enable VoocPHY\n",
+-                                 state_name);
+-                        battmgr->vooc_limits_set = false;
+-                        battmgr->last_configured_adap_type = -1;
+-                        power_supply_changed(battmgr->usb_psy);
+-                } else if (!battmgr->vooc_fallback_active) {
+-                        dev_info(battmgr->dev,
+-                                 "vooc: %u consecutive communication errors (%s), falling back to standard 5V/2A charging\n",
+-                                 battmgr->vooc_commu_failures, state_name);
+-                        battmgr->vooc_fallback_active = true;
+-                        battmgr->vooc_limits_set = false;
+-                        battmgr->last_configured_adap_type = -1;
+-                        power_supply_changed(battmgr->usb_psy);
++                battmgr->vooc_ongoing = true;
++                battmgr->dcp_no_vooc_cycles = 0;
++        } else {
++                if (vooc_state == ADSP_VPHY_FAST_NOTIFY_ABSENT ||
++                    vooc_state == ADSP_VPHY_FAST_NOTIFY_FULL ||
++                    vooc_state == ADSP_VPHY_FAST_NOTIFY_ERR_COMMU ||
++                    vooc_state == ADSP_VPHY_FAST_NOTIFY_COMMU_TIME_OUT ||
++                    vooc_state == ADSP_VPHY_FAST_NOTIFY_COMMU_CLK_ERR ||
++                    vooc_state == ADSP_VPHY_FAST_NOTIFY_CRASH)
++                        battmgr->vooc_ongoing = false;
++
++                if (vooc_state == ADSP_VPHY_FAST_NOTIFY_ERR_COMMU ||
++                    vooc_state == ADSP_VPHY_FAST_NOTIFY_COMMU_TIME_OUT ||
++                    vooc_state == ADSP_VPHY_FAST_NOTIFY_COMMU_CLK_ERR) {
++                        battmgr->vooc_commu_failures++;
++                        if (battmgr->vooc_commu_failures < 2) {
++                                dev_warn(battmgr->dev,
++                                         "vooc: communication error (%s), will re-enable VoocPHY\n",
++                                         state_name);
++                                battmgr->vooc_limits_set = false;
++                                battmgr->last_configured_adap_type = -1;
++                                power_supply_changed(battmgr->usb_psy);
++                        } else if (!battmgr->vooc_fallback_active) {
++                                dev_info(battmgr->dev,
++                                         "vooc: %u consecutive communication errors (%s), falling back to standard 5V/2A charging\n",
++                                         battmgr->vooc_commu_failures, state_name);
++                                battmgr->vooc_fallback_active = true;
++                                battmgr->vooc_limits_set = false;
++                                battmgr->last_configured_adap_type = -1;
++                                power_supply_changed(battmgr->usb_psy);
++                        }
+                 }
+         }
+ 
+@@ -2629,10 +2653,11 @@ static void qcom_battmgr_oplus_apply_adap_limits(struct qcom_battmgr *battmgr,
+ 		if (!fallback_non_vooc) {
+ 			pdo_mv = 0;
+ 			icl_ua = 7300000;
+-			fcc_ua = 7300000;
+-			skip_fcc = true;
++			fcc_ua = 2000000;
++			skip_fcc = battmgr->vooc_ongoing;
+ 			dev_info(battmgr->dev,
+-				 "oplus: DCP adapter detected, setting 7.3A ICL (VOOC/SuperVOOC)\n");
++				 "oplus: DCP adapter detected, setting 7.3A ICL / %s (VOOC/SuperVOOC)\n",
++				 skip_fcc ? "skipping FCC" : "2.0A baseline FCC");
+ 		} else {
+ 			pdo_mv = 0;
+ 			icl_ua = 2000000;
+@@ -2748,24 +2773,33 @@ static void qcom_battmgr_oplus_apply_adap_limits(struct qcom_battmgr *battmgr,
+ 	/* Enable or inhibit charging according to charge_behaviour */
+ 	mutex_lock(&battmgr->lock);
+ 	if (battmgr->charge_behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE) {
++		qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_SET,
++					      USB_OPLUS_VOOCPHY_ENABLE, 0);
+ 		qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_SET,
+ 					    BATT_OPLUS_CHG_EN, 0);
+ 		qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_SET,
+ 					    USB_SUSPEND_PMIC, 1);
+ 		mutex_unlock(&battmgr->lock);
+-		return;
++		goto out_unlock;
+ 	} else if (battmgr->charge_behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE) {
++		qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_SET,
++					      USB_SUSPEND_PMIC, 0);
++		qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_SET,
++					      USB_OPLUS_VOOCPHY_ENABLE, 0);
+ 		ret = qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_SET,
+ 						    BATT_OPLUS_CHG_EN, 0);
+ 		skip_fcc = true;
+ 	} else {
++		qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_SET,
++					      USB_SUSPEND_PMIC, 0);
+ 		ret = qcom_battmgr_request_property(battmgr,
+ 						    BATTMGR_BAT_PROPERTY_SET,
+ 						    BATT_OPLUS_CHG_EN, 1);
+-		if (adap_type == POWER_SUPPLY_USB_TYPE_DCP && !fallback_non_vooc)
++		if (adap_type == POWER_SUPPLY_USB_TYPE_DCP)
+ 			qcom_battmgr_request_property(battmgr,
+ 						      BATTMGR_USB_PROPERTY_SET,
+-						      USB_OPLUS_VOOCPHY_ENABLE, 1);
++						      USB_OPLUS_VOOCPHY_ENABLE,
++						      fallback_non_vooc ? 0 : 1);
+ 	}
+ 	mutex_unlock(&battmgr->lock);
+ 	if (ret)
+@@ -2877,6 +2911,14 @@ static void qcom_battmgr_oplus_gauge_init(struct qcom_battmgr *battmgr)
+         if (ret)
+                 dev_warn(battmgr->dev, "failed to send BATT_UPDATE_SOC_SMOOTH_PARAM: %d (non-fatal)\n", ret);
+ 
++        /* Clear any stale PMIC suspend / inhibit state on boot */
++        mutex_lock(&battmgr->lock);
++        qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_SET,
++                                      USB_SUSPEND_PMIC, 0);
++        qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_SET,
++                                      BATT_OPLUS_CHG_EN, 1);
++        mutex_unlock(&battmgr->lock);
++
+         /*
+          * Step 5: Detect adapter type and set charging parameters.
+          * Query USB_ADAP_TYPE to determine the actual charger type,
+@@ -2987,8 +3029,20 @@ static void qcom_battmgr_voocphy_recheck(struct work_struct *work)
+                         battmgr->last_configured_adap_type = -1;
+                         battmgr->vooc_commu_failures = 0;
+                         battmgr->vooc_fallback_active = false;
++                        battmgr->vooc_ongoing = false;
++                        battmgr->dcp_no_vooc_cycles = 0;
+                         battmgr->pd_sourcecap_done = false;
+                         battmgr->pd_9v_attempted = false;
++                        if (battmgr->charge_behaviour != POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) {
++                                battmgr->charge_behaviour = POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
++                                mutex_lock(&battmgr->lock);
++                                qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_SET,
++                                                              USB_SUSPEND_PMIC, 0);
++                                qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_SET,
++                                                              BATT_OPLUS_CHG_EN, 1);
++                                mutex_unlock(&battmgr->lock);
++                                power_supply_changed(battmgr->bat_psy);
++                        }
+                 }
+                 goto reschedule;
+         }
+@@ -3035,17 +3089,33 @@ static void qcom_battmgr_voocphy_recheck(struct work_struct *work)
+                 goto reschedule;
+         }
+ 
+-        /* Subsequent cycles for DCP: re-enable VoocPHY (stock behavior) */
++        /* Subsequent cycles for DCP: re-enable VoocPHY or fall back if no handshake */
+         if (adap_type == POWER_SUPPLY_USB_TYPE_DCP &&
++            battmgr->charge_behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO &&
+             !battmgr->vooc_fallback_active) {
+-                mutex_lock(&battmgr->lock);
+-                ret = qcom_battmgr_request_property(battmgr,
+-                                BATTMGR_USB_PROPERTY_SET,
+-                                USB_OPLUS_VOOCPHY_ENABLE, 1);
+-                mutex_unlock(&battmgr->lock);
+-                if (ret)
+-                        dev_dbg(battmgr->dev,
+-                                "voocphy re-enable failed: %d\n", ret);
++                if (!battmgr->vooc_ongoing) {
++                        battmgr->dcp_no_vooc_cycles++;
++                        if (battmgr->dcp_no_vooc_cycles >= 3) {
++                                dev_info(battmgr->dev,
++                                         "vooc: no VOOC handshake after %u cycles, falling back to standard 5V/2A DCP charging\n",
++                                         battmgr->dcp_no_vooc_cycles);
++                                battmgr->vooc_fallback_active = true;
++                                battmgr->vooc_limits_set = false;
++                                battmgr->last_configured_adap_type = -1;
++                                qcom_battmgr_oplus_apply_adap_limits(battmgr, adap_type, true);
++                                power_supply_changed(battmgr->bat_psy);
++                                power_supply_changed(battmgr->usb_psy);
++                        } else {
++                                mutex_lock(&battmgr->lock);
++                                ret = qcom_battmgr_request_property(battmgr,
++                                                BATTMGR_USB_PROPERTY_SET,
++                                                USB_OPLUS_VOOCPHY_ENABLE, 1);
++                                mutex_unlock(&battmgr->lock);
++                                if (ret)
++                                        dev_dbg(battmgr->dev,
++                                                "voocphy re-enable failed: %d\n", ret);
++                        }
++                }
+         }
+ 
+ reschedule:
+@@ -3140,6 +3210,7 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+ 		return -ENOMEM;
+ 
+ 	battmgr->dev = dev;
++	auxiliary_set_drvdata(adev, battmgr);
+ 
+ 	psy_cfg.drv_data = battmgr;
+ 	psy_cfg.fwnode = dev_fwnode(&adev->dev);
+@@ -3250,6 +3321,27 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
+ 	return 0;
+ }
+ 
++static void qcom_battmgr_shutdown(struct auxiliary_device *adev)
++{
++	struct qcom_battmgr *battmgr = auxiliary_get_drvdata(adev);
++
++	if (!battmgr)
++		return;
++
++	cancel_delayed_work_sync(&battmgr->voocphy_recheck_work);
++
++	if (battmgr->service_up) {
++		mutex_lock(&battmgr->lock);
++		qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_SET,
++					      USB_OPLUS_VOOCPHY_ENABLE, 0);
++		qcom_battmgr_request_property(battmgr, BATTMGR_USB_PROPERTY_SET,
++					      USB_SUSPEND_PMIC, 0);
++		qcom_battmgr_request_property(battmgr, BATTMGR_BAT_PROPERTY_SET,
++					      BATT_OPLUS_CHG_EN, 1);
++		mutex_unlock(&battmgr->lock);
++	}
++}
++
+ static const struct auxiliary_device_id qcom_battmgr_id_table[] = {
+ 	{ .name = "pmic_glink.power-supply", },
+ 	{},
+@@ -3259,6 +3351,7 @@ MODULE_DEVICE_TABLE(auxiliary, qcom_battmgr_id_table);
+ static struct auxiliary_driver qcom_battmgr_driver = {
+ 	.name = "pmic_glink_power_supply",
+ 	.probe = qcom_battmgr_probe,
++	.shutdown = qcom_battmgr_shutdown,
+ 	.id_table = qcom_battmgr_id_table,
+ };
+ 
+-- 
+2.43.0
+
